@@ -3174,6 +3174,38 @@ class CanbosoProviderAdapter(BaseProviderAdapter):
                 return await _req(s)
 
 
+def _match_tier_unit_price(tiers: Any, quantity: int = 1) -> Optional[float]:
+    """
+    Resolve unit price for `quantity` from a provider's wholesale tier list.
+    Supports snake_case (min_qty/max_qty/unit_price) and camelCase (minQty/maxQty/price).
+    """
+    if not isinstance(tiers, list) or not tiers:
+        return None
+    qty = max(1, int(quantity or 1))
+    best_fallback_min = -1
+    best_fallback_price = None
+    for tier in tiers:
+        if not isinstance(tier, dict):
+            continue
+        try:
+            raw_min = tier.get("min_qty") if "min_qty" in tier else tier.get("minQty")
+            min_q = int(raw_min or 0)
+            raw_max = tier.get("max_qty") if "max_qty" in tier else tier.get("maxQty")
+            max_q = int(raw_max) if raw_max is not None else None
+            raw_p = tier.get("unit_price") if "unit_price" in tier else tier.get("price")
+            t_price = float(raw_p or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if t_price <= 0:
+            continue
+        if min_q <= qty and (max_q is None or qty <= max_q):
+            return t_price
+        if min_q <= qty and min_q >= best_fallback_min:
+            best_fallback_min = min_q
+            best_fallback_price = t_price
+    return best_fallback_price
+
+
 # -------------------------------------------------------------------------
 # 10. DigitalCore API Adapter (https://digitalcore.top/docs)
 # -------------------------------------------------------------------------
@@ -3221,34 +3253,9 @@ class DigitalCoreProviderAdapter(BaseProviderAdapter):
             if custom_val is not None:
                 return float(custom_val)
 
-        qty = max(1, int(quantity or 1))
-        tiers = p.get("tiers")
-        if isinstance(tiers, list) and tiers:
-            matched_tier_price = None
-            best_fallback_min = -1
-            best_fallback_price = None
-            for tier in tiers:
-                if not isinstance(tier, dict):
-                    continue
-                try:
-                    min_q = int(tier.get("minQty") if tier.get("minQty") is not None else (tier.get("min_qty") or 0))
-                    raw_max = tier.get("maxQty") if "maxQty" in tier else tier.get("max_qty")
-                    max_q = int(raw_max) if raw_max is not None else None
-                    t_price = float(tier.get("price") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                if t_price <= 0:
-                    continue
-                if min_q <= qty and (max_q is None or qty <= max_q):
-                    matched_tier_price = t_price
-                    break
-                if min_q <= qty and min_q >= best_fallback_min:
-                    best_fallback_min = min_q
-                    best_fallback_price = t_price
-            if matched_tier_price is not None:
-                return matched_tier_price
-            if best_fallback_price is not None:
-                return best_fallback_price
+        tier_price = _match_tier_unit_price(p.get("tiers"), quantity=quantity)
+        if tier_price is not None:
+            return tier_price
 
         base_price = extract_price_from_dict(p)
         if base_price is not None and float(base_price) > 0:
@@ -3560,6 +3567,361 @@ class DigitalCoreProviderAdapter(BaseProviderAdapter):
 
 
 # -------------------------------------------------------------------------
+# 11. Warzone Shop API v1 Adapter (https://api.warzoneshop.in)
+# -------------------------------------------------------------------------
+_WARZONESHOP_CATALOG_CACHE: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
+_WARZONESHOP_CATALOG_LOCKS: Dict[str, asyncio.Lock] = {}
+_WARZONESHOP_RATE_UNTIL: Dict[str, float] = {}
+_WARZONESHOP_CACHE_TTL = 45.0
+
+
+class WarzoneShopProviderAdapter(BaseProviderAdapter):
+    """
+    Warzone Shop REST API v1 Adapter.
+    Docs: https://api.warzoneshop.in
+    Supports /api/v1/{me, products, order, orders, order/{id}, stats} using X-API-Key header.
+    """
+    def __init__(self, base_url: str, api_key: str, field_mapping: Optional[Any] = None):
+        super().__init__(base_url, api_key, field_mapping=field_mapping)
+        clean_base = self.base_url.rstrip('/')
+        if clean_base.lower().endswith('/api/v1'):
+            self.api_v1_url = clean_base
+        else:
+            self.api_v1_url = f"{clean_base}/api/v1"
+        self.provider_type = "warzoneshop"
+
+    def get_headers(self, extra_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {
+            "X-API-Key": self.api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        return headers
+
+    def _handle_rate_limit(self, cache_key: str, resp: aiohttp.ClientResponse) -> int:
+        retry_after = 2
+        try:
+            ra_hdr = resp.headers.get("Retry-After")
+            if ra_hdr:
+                retry_after = max(1, int(float(ra_hdr)))
+        except Exception:
+            pass
+        _WARZONESHOP_RATE_UNTIL[cache_key] = time.time() + min(retry_after, 60)
+        logger.warning(f"WarzoneShop rate limited (429). Cooling down for {retry_after}s.")
+        return retry_after
+
+    def _resolve_unit_price(
+        self,
+        s: Dict[str, Any],
+        quantity: int = 1,
+        custom_price_field: Optional[str] = None
+    ) -> Optional[float]:
+        if custom_price_field and s.get(custom_price_field) is not None:
+            custom_val = extract_price_from_dict(s, custom_field=custom_price_field)
+            if custom_val is not None:
+                return float(custom_val)
+
+        pricing_mode = str(s.get("pricing") or "").lower()
+        if pricing_mode == "unavailable":
+            return None
+
+        if pricing_mode != "custom":
+            tier_price = _match_tier_unit_price(s.get("price_tiers"), quantity=quantity)
+            if tier_price is not None:
+                return tier_price
+
+        base_price = extract_price_from_dict(s)
+        return float(base_price) if base_price is not None else None
+
+    def _standardize_warzoneshop_catalog(self, raw_services: List[Any]) -> List[Dict[str, Any]]:
+        formatted: List[Dict[str, Any]] = []
+        custom_price_field = (self.field_mapping.get("price_field") or "").strip() or None
+        custom_stock_field = (self.field_mapping.get("stock_field") or "").strip() or None
+        custom_id_field = (self.field_mapping.get("id_field") or "").strip() or None
+
+        for s in raw_services:
+            if not isinstance(s, dict):
+                continue
+            s_id = (
+                s.get(custom_id_field)
+                if (custom_id_field and s.get(custom_id_field) is not None)
+                else (s.get("service_id") or s.get("id"))
+            )
+            if s_id is None or not str(s_id).strip():
+                continue
+            s_id_str = str(s_id).strip()
+
+            s_name = str(s.get("name") or f"Service #{s_id_str}").strip()
+            s_desc = str(s.get("description") or "").strip()
+            pricing_mode = str(s.get("pricing") or "").lower()
+
+            u_price = self._resolve_unit_price(s, quantity=1, custom_price_field=custom_price_field)
+            price_usd = float(u_price) if (u_price is not None and u_price > 0) else 0.0
+
+            is_orderable = s.get("orderable")
+            in_stock = s.get("in_stock")
+            if is_orderable is False or in_stock is False or pricing_mode == "unavailable" or price_usd <= 0:
+                stock_val = 0
+            else:
+                extracted_s = extract_stock_from_dict(s, allow_boolean=False, custom_field=custom_stock_field)
+                stock_val = max(0, int(extracted_s or 0))
+
+            req_email = bool(s.get("requiresEmailActivation") or s.get("requires_email"))
+
+            formatted.append({
+                "id": s_id_str,
+                "service_id": s_id_str,
+                "name": s_name,
+                "name_ar": s_name,
+                "name_en": s_name,
+                "name_ru": s_name,
+                "description": s_desc,
+                "description_ar": s_desc,
+                "description_en": s_desc,
+                "description_ru": s_desc,
+                "price": price_usd,
+                "stock": stock_val,
+                "pricing": pricing_mode,
+                "price_tiers": s.get("price_tiers") if isinstance(s.get("price_tiers"), list) else None,
+                "orderable": bool(is_orderable if is_orderable is not None else (stock_val > 0)),
+                "in_stock": bool(in_stock if in_stock is not None else (stock_val > 0)),
+                "requires_email": req_email,
+                "requiresEmailActivation": req_email
+            })
+        return formatted
+
+    async def fetch_catalog(self, session: Optional[aiohttp.ClientSession] = None, force_refresh: bool = False) -> Optional[List[Dict[str, Any]]]:
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        now_ts = time.time()
+
+        if now_ts < _WARZONESHOP_RATE_UNTIL.get(cache_key, 0):
+            if cache_key in _WARZONESHOP_CATALOG_CACHE:
+                return _WARZONESHOP_CATALOG_CACHE[cache_key][0]
+            return None
+
+        if not force_refresh and cache_key in _WARZONESHOP_CATALOG_CACHE:
+            cached_list, cached_time = _WARZONESHOP_CATALOG_CACHE[cache_key]
+            if (now_ts - cached_time) < _WARZONESHOP_CACHE_TTL and cached_list is not None:
+                return cached_list
+
+        lock = _WARZONESHOP_CATALOG_LOCKS.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            now_ts = time.time()
+            if now_ts < _WARZONESHOP_RATE_UNTIL.get(cache_key, 0):
+                if cache_key in _WARZONESHOP_CATALOG_CACHE:
+                    return _WARZONESHOP_CATALOG_CACHE[cache_key][0]
+                return None
+
+            if not force_refresh and cache_key in _WARZONESHOP_CATALOG_CACHE:
+                cached_list, cached_time = _WARZONESHOP_CATALOG_CACHE[cache_key]
+                if (now_ts - cached_time) < _WARZONESHOP_CACHE_TTL and cached_list is not None:
+                    return cached_list
+
+            url = f"{self.api_v1_url}/products"
+
+            async def _req(s: aiohttp.ClientSession):
+                try:
+                    async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=15, connect=6)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            raw_list = data.get("services") if (isinstance(data, dict) and isinstance(data.get("services"), list)) else extract_products_list_from_json(data)
+                            standardized = self._standardize_warzoneshop_catalog(raw_list or [])
+                            _WARZONESHOP_CATALOG_CACHE[cache_key] = (standardized, time.time())
+                            return standardized
+                        elif resp.status == 429:
+                            self._handle_rate_limit(cache_key, resp)
+                        elif resp.status in (401, 403):
+                            logger.warning(f"WarzoneShop auth failed ({resp.status}) on {url}")
+                            return None
+                        else:
+                            logger.warning(f"WarzoneShop catalog {url} returned HTTP {resp.status}")
+                except Exception as e:
+                    logger.warning(f"WarzoneShop catalog fetch error: {e}")
+
+                if cache_key in _WARZONESHOP_CATALOG_CACHE:
+                    return _WARZONESHOP_CATALOG_CACHE[cache_key][0]
+                return None
+
+            if session:
+                return await _req(session)
+            else:
+                async with aiohttp.ClientSession() as s:
+                    return await _req(s)
+
+    async def fetch_stock(self, provider_product_id: Any, session: Optional[aiohttp.ClientSession] = None) -> Optional[int]:
+        prov_pid = str(provider_product_id).strip()
+        catalog = await self.fetch_catalog(session=session)
+        if catalog:
+            for p in catalog:
+                if matches_product_id(p, prov_pid):
+                    return int(p.get("stock", 0))
+        return None
+
+    async def fetch_live_product_price(self, provider_product_id: Any, quantity: int = 1, session: Optional[aiohttp.ClientSession] = None) -> Optional[float]:
+        prov_pid = str(provider_product_id).strip()
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        now_ts = time.time()
+        use_force = False
+        if cache_key not in _WARZONESHOP_CATALOG_CACHE or (now_ts - _WARZONESHOP_CATALOG_CACHE[cache_key][1]) > 15.0:
+            use_force = now_ts >= _WARZONESHOP_RATE_UNTIL.get(cache_key, 0)
+
+        custom_price_field = (self.field_mapping.get("price_field") or "").strip() or None
+        catalog = await self.fetch_catalog(session=session, force_refresh=use_force)
+        if catalog:
+            for p in catalog:
+                if matches_product_id(p, prov_pid):
+                    u_price = self._resolve_unit_price(p, quantity=quantity, custom_price_field=custom_price_field)
+                    if u_price is not None and u_price > 0:
+                        return float(u_price)
+                    p_base = float(p.get("price") or 0.0)
+                    return p_base if p_base > 0 else None
+        return None
+
+    async def fetch_balance(self, session: Optional[aiohttp.ClientSession] = None) -> Optional[Dict[str, Any]]:
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        if time.time() < _WARZONESHOP_RATE_UNTIL.get(cache_key, 0):
+            return None
+        url = f"{self.api_v1_url}/me"
+
+        async def _req(s: aiohttp.ClientSession):
+            try:
+                async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            return data
+                    elif resp.status == 429:
+                        self._handle_rate_limit(cache_key, resp)
+            except Exception as e:
+                logger.debug(f"WarzoneShop balance fetch failed: {e}")
+            return None
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+    async def _fetch_order_items_fallback(self, s: aiohttp.ClientSession, order_id: str) -> Optional[List[str]]:
+        url = f"{self.api_v1_url}/order/{order_id}"
+        try:
+            async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict):
+                        order_obj = data.get("order") if isinstance(data.get("order"), dict) else data
+                        delivered = order_obj.get("delivered_products") or order_obj.get("products") or []
+                        if isinstance(delivered, list) and delivered:
+                            cleaned = [str(x).strip() for x in delivered if str(x).strip()]
+                            if cleaned:
+                                return cleaned
+        except Exception as e:
+            logger.debug(f"WarzoneShop order detail fallback failed for {order_id}: {e}")
+        return None
+
+    async def execute_order(
+        self,
+        provider_product_id: Any,
+        quantity: int,
+        expected_price: Optional[float] = None,
+        client_order_ref: Optional[str] = None,
+        session: Optional[aiohttp.ClientSession] = None,
+        customer_email: Optional[Any] = None
+    ) -> List[str]:
+        """
+        Executes order via POST /api/v1/order sending strictly {"service_id": <id>, "quantity": <qty>}.
+        Follows official docs error semantics (only retries 503 / short 429 / connection failure).
+        """
+        prov_pid = str(provider_product_id).strip()
+        qty = max(1, int(quantity))
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+
+        pid_field = (self.field_mapping.get("buy_pid_field") or "").strip() or "service_id"
+        qty_field = (self.field_mapping.get("buy_qty_field") or "").strip() or "quantity"
+        payload: Dict[str, Any] = {pid_field: prov_pid, qty_field: qty}
+
+        default_ep = f"{self.api_v1_url}/order"
+        ep = self._get_custom_buy_endpoints([default_ep])[0]
+
+        def _raise_mapped_error(status: int, err_msg: str):
+            err_l = err_msg.lower()
+            if "balance" in err_l:
+                raise Exception(f"Provider balance insufficient: {err_msg}")
+            elif "out of stock" in err_l or "accounts available" in err_l or "stock" in err_l:
+                raise Exception(f"Out of stock ({err_msg})")
+            elif "email" in err_l:
+                raise Exception(f"Provider requires email: {err_msg}")
+            elif status in (401, 403) or "x-api-key" in err_l or "revoked" in err_l or "unauthorized" in err_l:
+                raise Exception(f"Provider authentication error ({err_msg})")
+            raise Exception(f"Provider error: {err_msg}")
+
+        async def _req(s: aiohttp.ClientSession) -> List[str]:
+            for attempt in range(2):
+                try:
+                    logger.info(f"Executing WarzoneShop order on {ep} with payload: {payload}")
+                    async with s.post(ep, headers=self.get_headers(), json=payload, timeout=aiohttp.ClientTimeout(total=45, connect=10)) as resp:
+                        if resp.status in (200, 201):
+                            data = await resp.json(content_type=None)
+                            if isinstance(data, dict):
+                                if data.get("success") is False:
+                                    err_m = str(data.get("error") or data.get("msg") or data.get("message") or "Order failed")
+                                    _raise_mapped_error(resp.status, err_m)
+
+                                items = data.get("products")
+                                if items is None:
+                                    items = data.get("delivered_products") or data.get("items")
+                                if isinstance(items, list) and items:
+                                    cleaned = [str(it).strip() for it in items if str(it).strip()]
+                                    if cleaned:
+                                        return cleaned
+                                elif isinstance(items, str) and items.strip():
+                                    return [ln.strip() for ln in items.splitlines() if ln.strip()]
+
+                                ord_id = str(data.get("order_id") or "").strip()
+                                if ord_id:
+                                    recovered = await self._fetch_order_items_fallback(s, ord_id)
+                                    if recovered:
+                                        return recovered
+                                    if data.get("success") is True:
+                                        return [f"Order #{ord_id} Completed Successfully"]
+
+                            raise Exception("Provider returned empty delivery data")
+
+                        err_msg = await self._parse_error_response(resp)
+                        logger.warning(f"WarzoneShop order on {ep} returned HTTP {resp.status}: {err_msg}")
+                        if resp.status == 429:
+                            retry_after = self._handle_rate_limit(cache_key, resp)
+                            if attempt == 0 and retry_after <= 3:
+                                await asyncio.sleep(retry_after)
+                                continue
+                            raise Exception(f"WarzoneShop rate limit exceeded (retry after {retry_after}s): {err_msg}")
+                        elif resp.status == 503 and attempt == 0:
+                            logger.warning("WarzoneShop returned 503 (safe retry — nothing charged). Retrying in 1.5s...")
+                            await asyncio.sleep(1.5)
+                            continue
+                        _raise_mapped_error(resp.status, err_msg)
+                except aiohttp.ClientConnectorError as conn_err:
+                    if attempt == 0:
+                        logger.warning(f"WarzoneShop connection error on {ep}, retrying once: {conn_err}")
+                        await asyncio.sleep(1.5)
+                        continue
+                    raise Exception(f"Cannot connect to provider: {conn_err}")
+                except (aiohttp.ServerTimeoutError, asyncio.TimeoutError) as to_err:
+                    raise Exception(f"Provider request timed out: {to_err}")
+
+            raise Exception("Provider error: Unable to complete WarzoneShop order")
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+
+# -------------------------------------------------------------------------
 # Provider Factory Function
 # -------------------------------------------------------------------------
 def get_provider_adapter(base_url: str, api_key: str, field_mapping: Optional[Any] = None) -> BaseProviderAdapter:
@@ -3586,6 +3948,8 @@ def get_provider_adapter(base_url: str, api_key: str, field_mapping: Optional[An
         return CanbosoProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     elif "digitalcore" in clean_url or "/api/user" in clean_url:
         return DigitalCoreProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif "warzoneshop" in clean_url:
+        return WarzoneShopProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     elif "roboticvn" in clean_url:
         return RoboticvnProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     else:

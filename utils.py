@@ -26,7 +26,8 @@ def normalize_provider_url(url: str) -> str:
         '/api/reseller/products', '/reseller/products',
         '/api/reseller', '/reseller',
         '/docs', '/api-docs', '/api/docs', 
-        '/api/v1/products', '/api/products', '/v1/products', '/products', 
+        '/api/v1/products', '/api/v1/order', '/api/v1/orders', '/api/v1/me', '/api/v1/stats',
+        '/api/products', '/v1/products', '/products', 
         '/api/v1/catalog', '/v1/catalog', '/catalog', 
         '/api/v2', '/api/v1', '/api', '/v1'
     ]
@@ -232,7 +233,7 @@ def matches_product_id(p, target_id) -> bool:
     if not isinstance(p, dict):
         return False
     t_str = str(target_id).strip().lower()
-    for key in ['id', '_id', 'product_id', 'productId', 'service', 'code', 'sku', 'slug', 'item_id']:
+    for key in ['id', '_id', 'service_id', 'product_id', 'productId', 'service', 'code', 'sku', 'slug', 'item_id']:
         val = p.get(key)
         if val is not None and str(val).strip().lower() == t_str:
             return True

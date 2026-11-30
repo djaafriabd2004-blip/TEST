@@ -3843,6 +3843,7 @@ async def fetch_provider_store_name(base_url, api_key):
     is_supabase = "supabase.co" in base_url
     is_canboso = "canboso" in base_url.lower()
     is_digitalcore = "digitalcore" in base_url.lower()
+    is_warzoneshop = "warzoneshop" in base_url.lower()
     
     if is_canboso:
         try:
@@ -3884,6 +3885,30 @@ async def fetch_provider_store_name(base_url, api_key):
         except Exception:
             pass
         return "DigitalCore API"
+
+    if is_warzoneshop:
+        try:
+            async with aiohttp.ClientSession() as session:
+                me_url = f"{base_url}/api/v1/me"
+                async with session.get(me_url, headers={"X-API-Key": api_key}, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            fn = str(data.get("first_name") or "").strip()
+                            bal = data.get("wallet_balance")
+                            if fn and bal is not None:
+                                try:
+                                    return f"WarzoneShop ({fn} - ${float(bal):.2f})"
+                                except (ValueError, TypeError):
+                                    return f"WarzoneShop ({fn})"
+                            elif bal is not None:
+                                try:
+                                    return f"WarzoneShop (${float(bal):.2f})"
+                                except (ValueError, TypeError):
+                                    pass
+        except Exception:
+            pass
+        return "WarzoneShop API"
     
     headers = {
         "Api-Key": api_key,
