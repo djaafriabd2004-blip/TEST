@@ -3844,6 +3844,7 @@ async def fetch_provider_store_name(base_url, api_key):
     is_canboso = "canboso" in base_url.lower()
     is_digitalcore = "digitalcore" in base_url.lower()
     is_warzoneshop = "warzoneshop" in base_url.lower()
+    is_aitoolify = "aitoolifystudio" in base_url.lower() or "/api/reseller/v1" in base_url.lower()
     
     if is_canboso:
         try:
@@ -3909,6 +3910,25 @@ async def fetch_provider_store_name(base_url, api_key):
         except Exception:
             pass
         return "WarzoneShop API"
+
+    if is_aitoolify:
+        try:
+            async with aiohttp.ClientSession() as session:
+                bal_url = f"{base_url}/api/reseller/v1/balance"
+                ai_headers = {"Authorization": f"Bearer {api_key}", "X-API-Key": api_key}
+                async with session.get(bal_url, headers=ai_headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict) and data.get("balance") is not None:
+                            try:
+                                bal_val = float(data["balance"])
+                                curr = str(data.get("currency") or "USD").upper()
+                                return f"Aitoolify (${bal_val:.2f} {curr})"
+                            except (ValueError, TypeError):
+                                pass
+        except Exception:
+            pass
+        return "Aitoolify Reseller API"
     
     headers = {
         "Api-Key": api_key,

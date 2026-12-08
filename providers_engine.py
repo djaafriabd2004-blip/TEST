@@ -2402,7 +2402,8 @@ class AitoolifyProviderAdapter(BaseProviderAdapter):
                 except Exception:
                     stock_val = 0
 
-            req_email = bool(p.get("requires_email", False))
+            req_acct = bool(p.get("requires_account", False))
+            req_email = bool(p.get("requires_email", False) or req_acct)
 
             formatted.append({
                 "id": str(p_id),
@@ -2419,6 +2420,7 @@ class AitoolifyProviderAdapter(BaseProviderAdapter):
                 "stock": stock_val,
                 "is_unlimited": bool(p.get("is_unlimited", False)),
                 "custom_emoji_id": p.get("custom_emoji_id"),
+                "requires_account": req_acct,
                 "requires_email": req_email,
                 "requiresEmailActivation": req_email
             })
@@ -2555,7 +2557,17 @@ class AitoolifyProviderAdapter(BaseProviderAdapter):
             if email_list:
                 if len(email_list) < int(quantity):
                     email_list = email_list + [email_list[-1]] * (int(quantity) - len(email_list))
-                payload["customer_email"] = ",".join(email_list[:int(quantity)])
+                is_acct_flow = False
+                cache_key = f"{self.api_v1_url}:{self.api_key}"
+                if cache_key in _AITOOLIFY_CATALOG_CACHE:
+                    for cp in (_AITOOLIFY_CATALOG_CACHE[cache_key][0] or []):
+                        if matches_product_id(cp, prov_pid):
+                            is_acct_flow = bool(cp.get("requires_account", False))
+                            break
+                if is_acct_flow:
+                    payload["customer_accounts"] = email_list[:int(quantity)]
+                else:
+                    payload["customer_email"] = ",".join(email_list[:int(quantity)])
 
         ep_list = self._get_custom_buy_endpoints([f"{self.api_v1_url}/order"])
         ep = ep_list[0]

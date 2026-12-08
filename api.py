@@ -88,13 +88,16 @@ async def get_products_api(request):
     user = request.get("user")
     user_id = user["user_id"] if user else None
     from database import get_products, get_all_stock_counts, get_setting
-    from utils import get_product_unit_price
+    from utils import get_product_unit_price, apply_effective_user_pricing
     products = await get_products()
     hide_oos = (await get_setting("hide_out_of_stock", "0")) == "1"
     req_in_stock = request.query.get("in_stock")
     filter_in_stock = (req_in_stock == "1") or (req_in_stock is None and hide_oos)
     try:
-        stock_counts = await asyncio.wait_for(get_all_stock_counts(products, use_cache=True), timeout=12.0)
+        stock_counts = await asyncio.wait_for(
+            get_all_stock_counts(products, use_cache=True, refresh_stale_sync=True),
+            timeout=12.0
+        )
         # Re-read products after get_all_stock_counts so any live-synced prices are returned immediately!
         products = await get_products()
     except Exception as e:
@@ -139,14 +142,17 @@ async def get_products_api(request):
         if orig_price <= 0 and float(p_dict.get("last_provider_cost") or 0.0) > 0:
             orig_price = float(p_dict.get("last_provider_cost"))
             p_dict["price"] = orig_price
-        p_dict["original_price"] = orig_price
+        base_unit = get_product_unit_price(p_dict, 1) or orig_price
+        p_dict["original_price"] = base_unit
 
         if user_id:
-            if pid in custom_prices_map:
-                eff_price = round(custom_prices_map[pid], 2)
-            else:
-                base_unit = get_product_unit_price(p_dict, 1)
-                eff_price = round(base_unit * (1.0 - user_discount / 100.0), 2)
+            eff_price = apply_effective_user_pricing(
+                base_unit,
+                custom_price=custom_prices_map.get(pid),
+                discount_pct=user_discount,
+                provider_cost=p_dict.get("last_provider_cost"),
+                has_provider=(p_dict.get("provider_id") is not None)
+            )
             p_dict["price"] = eff_price
         final_p = float(p_dict.get("price", 0.0))
         p_dict["price_usd"] = final_p

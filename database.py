@@ -609,6 +609,7 @@ async def update_product(product_id, name_ar, name_en, name_ru, description_ar, 
             WHERE id=?
         """, (name_ar, name_en, name_ru, description_ar, description_en, description_ru, price, custom_emoji_id, description_entities_ar, description_entities_en, description_entities_ru, product_id))
         await db.commit()
+    invalidate_provider_stock_cache(product_id)
         
     if old_price is not None and abs(float(old_price) - float(price)) > 0.001:
         await cancel_all_pre_orders_for_product(product_id, bot=bot, reason="price_changed")
@@ -617,6 +618,7 @@ async def update_product_tier_prices(product_id: int, tier_prices_json: str):
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("UPDATE products SET tier_prices = ? WHERE id = ?;", (tier_prices_json, product_id))
         await db.commit()
+    invalidate_provider_stock_cache(product_id)
 
 async def delete_product(product_id):
     async with aiosqlite.connect(DB_NAME) as db:
@@ -761,6 +763,7 @@ async def update_product_pricing_strategy(
             WHERE id = ?;
         """, (pricing_type, margin_value, min_price, new_price, product_id))
         await db.commit()
+    invalidate_provider_stock_cache(product_id)
         
     if old_price is not None and abs(float(old_price) - float(new_price)) > 0.001:
         await cancel_all_pre_orders_for_product(product_id, bot=bot, reason="price_changed")
@@ -1075,7 +1078,7 @@ async def sync_single_provider_product(product_id: int, quantity: int = 1, force
     _PROVIDER_PRICE_SYNC_CACHE[product_id] = time.time()
     return product, local_count + int(prov_stock)
 
-async def get_all_stock_counts(products=None, use_cache=True, local_only=False, force_refresh=False, bot=None, provider_id=None):
+async def get_all_stock_counts(products=None, use_cache=True, local_only=False, force_refresh=False, bot=None, provider_id=None, refresh_stale_sync=False):
     """
     Optimized batch function to get stock counts & sync prices for all provider products in 1 DB connection
     with intelligent in-memory TTL caching and single bulk requests per provider.
@@ -1170,18 +1173,19 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
                         break
                         
                 if all_have_cached:
-                    for it in items:
-                        it_pid = it['product_id']
-                        cached_s, _ = _PROVIDER_STOCK_CACHE[it_pid]
-                        stock_counts[it_pid] = stock_counts.get(it_pid, 0) + cached_s
-                    # If any item in the cache is older than TTL, schedule a non-blocking background refresh
                     stale = any((now_ts - _PROVIDER_STOCK_CACHE[it['product_id']][1]) >= PROVIDER_STOCK_CACHE_TTL for it in items)
-                    if stale:
-                        try:
-                            asyncio.create_task(sync_provider_catalog_now(pr_id, force_refresh=False, bot=bot))
-                        except Exception:
-                            pass
-                    return
+                    if not stale or not refresh_stale_sync:
+                        for it in items:
+                            it_pid = it['product_id']
+                            cached_s, _ = _PROVIDER_STOCK_CACHE[it_pid]
+                            stock_counts[it_pid] = stock_counts.get(it_pid, 0) + cached_s
+                        # If any item in the cache is older than TTL, schedule a non-blocking background refresh
+                        if stale:
+                            try:
+                                asyncio.create_task(sync_provider_catalog_now(pr_id, force_refresh=False, bot=bot))
+                            except Exception:
+                                pass
+                        return
 
             adapter = get_provider_adapter(base_url, api_key, field_mapping=field_mapping)
             custom_price_field = (adapter.field_mapping.get("price_field") or "").strip() or None
@@ -2324,21 +2328,29 @@ async def get_effective_product_price(product, user_id, qty=1) -> float:
     1. Highest priority: User's custom fixed price for this product.
     2. Second priority: Tier/bulk quantity price.
     3. Third priority: User general percentage discount.
+    For provider-linked products, clamps at provider wholesale cost floor to keep quotes and checkout aligned.
     """
     if not product:
         return 0.0
     prod_dict = dict(product) if not isinstance(product, dict) else product
     prod_id = prod_dict.get('id')
-    
+    has_provider = prod_dict.get('provider_id') is not None
+    prov_cost = prod_dict.get('last_provider_cost')
+
+    from utils import get_product_unit_price, apply_effective_user_pricing
+
     if user_id and prod_id:
         custom_p = await get_user_product_price(user_id, prod_id)
         if custom_p is not None and custom_p > 0:
-            return round(custom_p, 2)
-            
-    from utils import get_product_unit_price
+            return apply_effective_user_pricing(
+                0.0, custom_price=custom_p, provider_cost=prov_cost, has_provider=has_provider
+            )
+
     unit_price = get_product_unit_price(product, qty)
     discount = await get_user_discount(user_id) if user_id else 0.0
-    return round(unit_price * (1.0 - discount / 100.0), 2)
+    return apply_effective_user_pricing(
+        unit_price, discount_pct=discount, provider_cost=prov_cost, has_provider=has_provider
+    )
 
 async def get_stats():
     async with aiosqlite.connect(DB_NAME) as db:

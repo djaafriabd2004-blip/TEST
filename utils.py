@@ -21,6 +21,8 @@ def normalize_provider_url(url: str) -> str:
         
     suffixes = [
         '/api/v2/telegram-buyer/products', '/api/v2/telegram-buyer',
+        '/api/reseller/v1/products', '/api/reseller/v1/order', '/api/reseller/v1/orders',
+        '/api/reseller/v1/balance', '/api/reseller/v1',
         '/api/user/products', '/api/user/product', '/api/user/me', '/api/user/buy', '/api/user',
         '/api/swagger', '/swagger', '/api/reseller/openapi.json', '/openapi.json',
         '/api/reseller/products', '/reseller/products',
@@ -336,6 +338,52 @@ def get_product_unit_price(product, qty: int) -> float:
         logger.warning(f"Error parsing tier_prices JSON: {e}")
     return round(base_price, 2)
 
+def compute_provider_cost_floor(provider_cost, has_provider: bool = True) -> float:
+    """
+    Returns the minimum 2-decimal selling unit price satisfying buy-time loss protection
+    ((price + 0.005) >= provider_cost) for provider-linked products.
+    """
+    if not has_provider:
+        return 0.0
+    try:
+        raw_cost = float(provider_cost or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if raw_cost <= 0:
+        return 0.0
+    floor = round(raw_cost, 2)
+    while (floor + 0.005) < raw_cost:
+        floor = round(floor + 0.01, 2)
+    return max(0.01, floor)
+
+def apply_effective_user_pricing(
+    unit_price: float,
+    custom_price=None,
+    discount_pct: float = 0.0,
+    provider_cost=None,
+    has_provider: bool = False
+) -> float:
+    """
+    Applies a user's custom fixed price or percentage discount while clamping imported
+    products above their provider cost floor to prevent false PRICE_CHANGED loops.
+    """
+    cost_floor = compute_provider_cost_floor(provider_cost, has_provider=has_provider)
+    if custom_price is not None:
+        try:
+            cp = float(custom_price)
+            if cp > 0:
+                val = round(cp, 2)
+                return max(val, cost_floor) if cost_floor > 0 else val
+        except (TypeError, ValueError):
+            pass
+
+    disc = float(discount_pct or 0.0)
+    base = float(unit_price or 0.0)
+    discounted = round(base * (1.0 - disc / 100.0), 2)
+    if cost_floor > 0:
+        return max(discounted, cost_floor)
+    return discounted
+
 def format_product_tier_prices_text(product, lang='en', html_mode: bool = False) -> str:
     """
     Formats localized text showing quantity tier prices for a product.
@@ -459,29 +507,41 @@ def format_product_message(product, lang, stock_count, discount_pct=0.0, custom_
     entities_json = prod_dict.get(f'description_entities_{lang}') or prod_dict.get('description_entities_en')
     desc_entities = deserialize_entities(entities_json)
 
-    # Format price string
+    # Format price string (matching effective checkout/API price floor protection)
     prod_price = get_product_unit_price(prod_dict, 1) or float(prod_dict.get('price', 0.0) or 0.0)
+    has_prov = prod_dict.get('provider_id') is not None
+    prov_cost = prod_dict.get('last_provider_cost')
+
     if custom_price is not None and custom_price > 0:
+        eff_custom = apply_effective_user_pricing(
+            prod_price, custom_price=custom_price, provider_cost=prov_cost, has_provider=has_prov
+        )
         if lang == 'ar':
-            price_str_html = f"<s>${prod_price:.2f}</s> <b>${custom_price:.2f} USD</b> (سعر خاص بك 🎯)"
-            price_str_plain = f"${prod_price:.2f} -> ${custom_price:.2f} USD (سعر خاص بك 🎯)"
+            price_str_html = f"<s>${prod_price:.2f}</s> <b>${eff_custom:.2f} USD</b> (سعر خاص بك 🎯)"
+            price_str_plain = f"${prod_price:.2f} -> ${eff_custom:.2f} USD (سعر خاص بك 🎯)"
         elif lang == 'ru':
-            price_str_html = f"<s>${prod_price:.2f}</s> <b>${custom_price:.2f} USD</b> (Ваша спеццена 🎯)"
-            price_str_plain = f"${prod_price:.2f} -> ${custom_price:.2f} USD (Ваша спеццена 🎯)"
+            price_str_html = f"<s>${prod_price:.2f}</s> <b>${eff_custom:.2f} USD</b> (Ваша спеццена 🎯)"
+            price_str_plain = f"${prod_price:.2f} -> ${eff_custom:.2f} USD (Ваша спеццена 🎯)"
         else:
-            price_str_html = f"<s>${prod_price:.2f}</s> <b>${custom_price:.2f} USD</b> (Your Special Price 🎯)"
-            price_str_plain = f"${prod_price:.2f} -> ${custom_price:.2f} USD (Your Special Price 🎯)"
+            price_str_html = f"<s>${prod_price:.2f}</s> <b>${eff_custom:.2f} USD</b> (Your Special Price 🎯)"
+            price_str_plain = f"${prod_price:.2f} -> ${eff_custom:.2f} USD (Your Special Price 🎯)"
     elif discount_pct > 0:
-        price_val = prod_price * (1 - discount_pct / 100)
-        if lang == 'ar':
-            price_str_html = f"<s>${prod_price:.2f}</s> <b>${price_val:.2f} USD</b> (خصم {discount_pct:.0f}%)"
-            price_str_plain = f"${prod_price:.2f} -> ${price_val:.2f} USD (خصم {discount_pct:.0f}%)"
-        elif lang == 'ru':
-            price_str_html = f"<s>${prod_price:.2f}</s> <b>${price_val:.2f} USD</b> (Скидка {discount_pct:.0f}%)"
-            price_str_plain = f"${prod_price:.2f} -> ${price_val:.2f} USD (Скидка {discount_pct:.0f}%)"
+        price_val = apply_effective_user_pricing(
+            prod_price, discount_pct=discount_pct, provider_cost=prov_cost, has_provider=has_prov
+        )
+        if price_val < prod_price - 0.001:
+            if lang == 'ar':
+                price_str_html = f"<s>${prod_price:.2f}</s> <b>${price_val:.2f} USD</b> (خصم {discount_pct:.0f}%)"
+                price_str_plain = f"${prod_price:.2f} -> ${price_val:.2f} USD (خصم {discount_pct:.0f}%)"
+            elif lang == 'ru':
+                price_str_html = f"<s>${prod_price:.2f}</s> <b>${price_val:.2f} USD</b> (Скидка {discount_pct:.0f}%)"
+                price_str_plain = f"${prod_price:.2f} -> ${price_val:.2f} USD (Скидка {discount_pct:.0f}%)"
+            else:
+                price_str_html = f"<s>${prod_price:.2f}</s> <b>${price_val:.2f} USD</b> ({discount_pct:.0f}% Discount)"
+                price_str_plain = f"${prod_price:.2f} -> ${price_val:.2f} USD ({discount_pct:.0f}% Discount)"
         else:
-            price_str_html = f"<s>${prod_price:.2f}</s> <b>${price_val:.2f} USD</b> ({discount_pct:.0f}% Discount)"
-            price_str_plain = f"${prod_price:.2f} -> ${price_val:.2f} USD ({discount_pct:.0f}% Discount)"
+            price_str_html = f"<code>${price_val:.2f} USD</code>"
+            price_str_plain = f"${price_val:.2f} USD"
     else:
         price_str_html = f"<code>${prod_price:.2f} USD</code>"
         price_str_plain = f"${prod_price:.2f} USD"
