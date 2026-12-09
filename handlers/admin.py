@@ -518,6 +518,17 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
         proofs_icon = "🟢" if auto_proofs == "1" else "🔴"
         proofs_min = await get_setting("auto_proofs_min_minutes", "5")
         proofs_max = await get_setting("auto_proofs_max_minutes", "20")
+
+        cat_enabled = await get_setting("auto_catalog_post_enabled", "1")
+        cat_icon = "🟢" if cat_enabled == "1" else "🔴"
+        cat_hours = await get_setting("auto_catalog_post_hours", "5")
+        cat_target = (await get_setting("auto_catalog_post_target", "channel") or "channel").strip().lower()
+        target_labels = {
+            "channel": "قناة الأخبار فقط / Channel" if lang == "ar" else "News Channel Only",
+            "users": "مستخدمي البوت فقط / Bot Users" if lang == "ar" else "Bot Users Only",
+            "both": "القناة + مستخدمي البوت / Both" if lang == "ar" else "Channel + Bot Users",
+        }
+        target_disp = target_labels.get(cat_target, target_labels["channel"])
         
         channels_list = ""
         if force_join and force_join != "None":
@@ -541,10 +552,40 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             proofs_min=proofs_min,
             proofs_max=proofs_max
         )
+        cat_status_txt = "مفعل 🟢" if cat_enabled == "1" else "معطل 🔴"
+        if lang == "ar":
+            text += (
+                f"\n\n📋 *نشر قائمة المنتجات المتوفرة تلقائياً:* {cat_status_txt}\n"
+                f"⏱️ *التكرار:* كل `{cat_hours}` ساعة\n"
+                f"🎯 *وجهة النشر:* `{target_disp}`"
+            )
+        else:
+            text += (
+                f"\n\n📋 *Auto Available-Products Catalog Post:* {'Enabled 🟢' if cat_enabled == '1' else 'Disabled 🔴'}\n"
+                f"⏱️ *Interval:* Every `{cat_hours}` hour(s)\n"
+                f"🎯 *Target:* `{target_disp}`"
+            )
+
         builder.button(text=get_text('btn_admin_set_force_join', lang), callback_data="admin_set_force_join")
         builder.button(text=get_text('btn_admin_set_news_ch', lang), callback_data="admin_set_news_ch")
         builder.button(text=get_text('btn_admin_auto_proofs_toggle', lang, status=proofs_icon), callback_data="admin_toggle_auto_proofs")
         builder.button(text=get_text('btn_admin_proofs_interval', lang, min_v=proofs_min, max_v=proofs_max), callback_data="admin_set_proofs_interval")
+        builder.button(
+            text=(f"📋 نشر قائمة المنتجات ({cat_hours}س): {cat_icon}" if lang == "ar" else f"📋 Auto Stock Catalog ({cat_hours}h): {cat_icon}"),
+            callback_data="admin_toggle_auto_catalog_post"
+        )
+        builder.button(
+            text=(f"⏱️ تعديل ساعات نشر القائمة (كل {cat_hours}س)" if lang == "ar" else f"⏱️ Catalog Post Interval ({cat_hours}h)"),
+            callback_data="admin_set_catalog_post_hours"
+        )
+        builder.button(
+            text=(f"🎯 وجهة النشر: {target_disp}" if lang == "ar" else f"🎯 Target: {target_disp}"),
+            callback_data="admin_cycle_catalog_post_target"
+        )
+        builder.button(
+            text=("⚡ توليد / نشر قائمة المنتجات الآن" if lang == "ar" else "⚡ Generate / Publish Available Products Now"),
+            callback_data="admin_generate_catalog_post"
+        )
         
     elif menu == "admin_support_settings":
         support = await get_setting("support_username", "None")
@@ -2288,6 +2329,180 @@ async def cb_admin_toggle_auto_proofs(callback: CallbackQuery, lang='en'):
     except Exception:
         pass
 
+
+@router.callback_query(F.data == "admin_toggle_auto_catalog_post")
+async def cb_admin_toggle_auto_catalog_post(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    current = await get_setting("auto_catalog_post_enabled", "1")
+    new_val = "0" if current == "1" else "1"
+    await set_setting("auto_catalog_post_enabled", new_val)
+
+    status_msg = "مفعل 🟢" if new_val == "1" else "معطل 🔴"
+    await callback.answer(f"📋 {status_msg}", show_alert=False)
+
+    text, reply_markup = await get_admin_settings_content("admin_channels", lang)
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data == "admin_cycle_catalog_post_target")
+async def cb_admin_cycle_catalog_post_target(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    order = ["channel", "users", "both"]
+    cur = (await get_setting("auto_catalog_post_target", "channel") or "channel").strip().lower()
+    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "channel"
+    await set_setting("auto_catalog_post_target", nxt)
+
+    names = {"channel": "قناة الأخبار فقط", "users": "مستخدمي البوت فقط", "both": "القناة + مستخدمي البوت"}
+    await callback.answer(f"🎯 {names.get(nxt, nxt)}", show_alert=False)
+
+    text, reply_markup = await get_admin_settings_content("admin_channels", lang)
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    except Exception:
+        pass
+
+
+async def _send_generated_catalog_preview(target_msg: Message, bot, lang: str = 'ar', refresh_stock: bool = False):
+    from utils import build_available_products_messages
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    bot_username = ""
+    try:
+        me = await bot.get_me()
+        bot_username = me.username or ""
+    except Exception:
+        pass
+
+    messages, avail_count = await build_available_products_messages(
+        bot_username=bot_username,
+        lang=lang if lang in ("ar", "en") else "ar",
+        refresh_stock=refresh_stock,
+    )
+
+    if not messages:
+        no_msg = (
+            "📭 لا توجد أي منتجات متوفرة في المخزون حالياً لتوليد القائمة."
+            if lang == "ar" else
+            "📭 There are currently no in-stock products available to generate a catalog post."
+        )
+        await target_msg.answer(no_msg, reply_markup=keyboards.get_admin_back_keyboard(lang))
+        return
+
+    for idx, msg_txt in enumerate(messages):
+        await target_msg.answer(msg_txt, parse_mode="HTML", disable_web_page_preview=True)
+        if idx < len(messages) - 1:
+            await asyncio.sleep(0.3)
+
+    cat_hours = await get_setting("auto_catalog_post_hours", "5")
+    cat_enabled = await get_setting("auto_catalog_post_enabled", "1")
+    ctrl_kb = InlineKeyboardBuilder()
+    ctrl_kb.button(
+        text="📢 نشر في قناة الأخبار الآن" if lang == "ar" else "📢 Publish to News Channel Now",
+        callback_data="admin_publish_catalog_channel"
+    )
+    ctrl_kb.button(
+        text="📣 إرسال لجميع مستخدمي البوت" if lang == "ar" else "📣 Broadcast to All Bot Users",
+        callback_data="admin_publish_catalog_users"
+    )
+    ctrl_kb.button(
+        text="🔄 تحديث المخزون وإعادة التوليد" if lang == "ar" else "🔄 Refresh Stock & Regenerate",
+        callback_data="admin_generate_catalog_post_fresh"
+    )
+    ctrl_kb.button(
+        text=f"⚙️ إعدادات النشر التلقائي (كل {cat_hours}س)" if lang == "ar" else f"⚙️ Auto-Publish Settings (every {cat_hours}h)",
+        callback_data="admin_channels"
+    )
+    ctrl_kb.button(text="🔙 Back / رجوع", callback_data="admin_menu")
+    ctrl_kb.adjust(1)
+
+    ctrl_txt = (
+        f"✅ <b>تم توليد قائمة المنتجات المتوفرة ({avail_count} منتج في {len(messages)} رسالة)!</b>\n"
+        f"📋 يمكنك نسخ الرسالة أعلاه مباشرة، أو الضغط للنشر الفوري:\n"
+        f"⏱️ النشر التلقائي: {'🟢 مفعل' if cat_enabled == '1' else '🔴 معطل'} (كل <code>{cat_hours}</code> ساعة)"
+        if lang == "ar" else
+        f"✅ <b>Generated available products catalog ({avail_count} items across {len(messages)} message(s))!</b>\n"
+        f"📋 Copy/forward the message above directly, or publish immediately below:\n"
+        f"⏱️ Auto-Publish: {'🟢 Enabled' if cat_enabled == '1' else '🔴 Disabled'} (every <code>{cat_hours}</code>h)"
+    )
+    await target_msg.answer(ctrl_txt, reply_markup=ctrl_kb.as_markup(), parse_mode="HTML")
+
+
+@router.callback_query(F.data.in_(["admin_generate_catalog_post", "admin_generate_catalog_post_fresh"]))
+async def cb_admin_generate_catalog_post(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    refresh_stock = (callback.data == "admin_generate_catalog_post_fresh")
+    await callback.answer("⏳ جاري توليد القائمة..." if lang == "ar" else "⏳ Generating catalog...")
+    await _send_generated_catalog_preview(callback.message, callback.bot, lang=lang, refresh_stock=refresh_stock)
+
+
+@router.message(F.text.in_([
+    "📋 قائمة المنتجات المتوفرة", "📋 Available Products Post", "📋 Каталог в наличии"
+]))
+async def msg_admin_generate_catalog_post(message: Message, lang='en'):
+    if not is_user_admin(message.from_user.id):
+        return
+    wait_msg = await message.answer("⏳ جاري توليد رسالة المنتجات المتوفرة..." if lang == "ar" else "⏳ Generating available products list...")
+    try:
+        await _send_generated_catalog_preview(message, message.bot, lang=lang, refresh_stock=False)
+    finally:
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data.in_(["admin_publish_catalog_channel", "admin_publish_catalog_users"]))
+async def cb_admin_publish_catalog_now(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    from utils import publish_available_products_catalog
+    import time as _time
+
+    target = "channel" if callback.data == "admin_publish_catalog_channel" else "users"
+    await callback.answer("⏳ جاري النشر..." if lang == "ar" else "⏳ Publishing...")
+    res = await publish_available_products_catalog(
+        callback.bot,
+        target=target,
+        lang=lang if lang in ("ar", "en") else "ar",
+        refresh_stock=False,
+    )
+    if target == "channel":
+        if res.get("channel_sent"):
+            await set_setting("auto_catalog_last_post_ts", str(int(_time.time())))
+            msg = (
+                f"✅ تم نشر قائمة المنتجات المتوفرة ({res['available_count']} منتج) في قناة الأخبار بنجاح!"
+                if lang == "ar" else
+                f"✅ Published available products catalog ({res['available_count']} items) to News Channel!"
+            )
+        elif res.get("channel_error") == "news_channel_not_configured":
+            msg = (
+                "⚠️ لم يتم تعيين قناة الأخبار بعد! افتح (📢 إعدادات القنوات) لتحديد قناة النشر أولاً."
+                if lang == "ar" else
+                "⚠️ News channel is not configured yet! Open Channels Settings first."
+            )
+        else:
+            msg = f"❌ تعذر النشر في القناة: {res.get('channel_error') or res.get('reason') or 'Unknown error'}"
+    else:
+        if res.get("users_sent", 0) > 0:
+            await set_setting("auto_catalog_last_post_ts", str(int(_time.time())))
+            msg = (
+                f"✅ تم إرسال قائمة المنتجات ({res['available_count']} منتج) إلى {res['users_sent']} مستخدم (فشل/حظر: {res['users_failed']})."
+                if lang == "ar" else
+                f"✅ Sent catalog ({res['available_count']} items) to {res['users_sent']} user(s) (failed/blocked: {res['users_failed']})."
+            )
+        else:
+            msg = "❌ لم يتم إرسال القائمة لأي مستخدم (تأكد من وجود منتجات متوفرة أو مستخدمين)."
+
+    await callback.message.answer(msg)
+
 # Settings FSM triggers
 @router.callback_query(F.data.startswith("admin_set_"))
 async def cb_admin_set_setting(callback: CallbackQuery, state: FSMContext, lang='en'):
@@ -2385,6 +2600,11 @@ async def cb_admin_set_setting(callback: CallbackQuery, state: FSMContext, lang=
             'en': "⏱️ Enter interval in minutes for auto sales proofs (e.g. `5-20` or `15`):",
             'ar': "⏱️ أدخل الفاصل الزمني بالدقائق للنشر التلقائي للمبيعات (مثال: `5-20` أو `15`):",
             'ru': "⏱️ Введите интервал в минутах для авто-публикации продаж (напр. `5-20` или `15`):"
+        },
+        "catalog_post_hours": {
+            'en': "⏱️ Enter interval in HOURS for auto-publishing available products (e.g. `5`, `3`, `12`, `24`):",
+            'ar': "⏱️ أدخل عدد الساعات للنشر التلقائي لقائمة المنتجات المتوفرة (مثال: `5` أو `3` أو `12`):",
+            'ru': "⏱️ Введите интервал в часах для авто-публикации каталога (напр. `5`, `12`):"
         }
     }
     
@@ -2426,6 +2646,21 @@ async def process_setting_value(message: Message, state: FSMContext, lang='en'):
                     raise ValueError()
             except Exception:
                 await message.answer("❌ صيغة غير صحيحة. يرجى إدخال أرقام صحيحة مثل `5-20` أو `15`.")
+        return
+
+    if setting_key == "catalog_post_hours":
+        try:
+            hrs = float(val.strip().replace(",", "."))
+            if hrs < 0.5 or hrs > 168:
+                raise ValueError()
+            hrs_str = str(int(hrs)) if hrs.is_integer() else str(round(hrs, 2))
+            await set_setting("auto_catalog_post_hours", hrs_str)
+            await message.answer(
+                f"✅ تم ضبط النشر التلقائي لقائمة المنتجات المتوفرة: كل {hrs_str} ساعة.",
+                reply_markup=keyboards.get_admin_back_keyboard(lang)
+            )
+        except Exception:
+            await message.answer("❌ قيمة غير صحيحة. أدخل رقماً بين 0.5 و 168 (مثال: `5`).", parse_mode="Markdown")
         return
 
     # Save setting key mappings
@@ -4036,11 +4271,12 @@ async def cb_admin_pull_external(callback: CallbackQuery, state: FSMContext, lan
         await callback.answer("❌ Unauthorized", show_alert=True)
         return
         
-    from database import get_providers
+    from database import get_providers, get_provider_error_counts_since
     providers = await get_providers()
+    error_counts = await get_provider_error_counts_since(24)
     
     text = get_text('prov_list_title', lang)
-    await callback.message.edit_text(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang), parse_mode="Markdown")
+    await callback.message.edit_text(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang, error_counts=error_counts), parse_mode="Markdown")
     await callback.answer()
 
 @router.callback_query(F.data == "admin_prov_setup_new")
@@ -4060,7 +4296,7 @@ async def cb_admin_prov_manage(callback: CallbackQuery, state: FSMContext, lang=
         return
     await state.clear()
     provider_id = int(callback.data.replace("admin_prov_manage_", ""))
-    from database import get_provider
+    from database import get_provider, get_provider_error_counts_since, get_provider_linked_products_count
     prov = await get_provider(provider_id)
     if not prov:
         await callback.answer("❌ Provider not found", show_alert=True)
@@ -4068,8 +4304,146 @@ async def cb_admin_prov_manage(callback: CallbackQuery, state: FSMContext, lang=
         
     prov_dict = dict(prov)
     display_name = prov_dict['store_name'] if prov_dict.get('store_name') else prov_dict['base_url']
+    err_counts = await get_provider_error_counts_since(24)
+    p_err_cnt = int(err_counts.get(provider_id, 0) or 0)
+    linked_cnt = await get_provider_linked_products_count(provider_id)
+    status_badge = f"🔴 {p_err_cnt} أخطاء (آخر 24 ساعة)" if p_err_cnt > 0 else "🟢 سليم (0 أخطاء)"
+
     text = get_text('prov_manage_title', lang, url=display_name)
-    await callback.message.edit_text(text, reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang), parse_mode="Markdown")
+    text += (
+        f"\n\n🆔 *ID:* `#{provider_id}`\n"
+        f"🌐 *URL:* `{prov_dict.get('base_url')}`\n"
+        f"📦 *Linked Products:* `{linked_cnt}`\n"
+        f"🩺 *Health (24h):* {status_badge}"
+    )
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang, error_count=p_err_cnt), parse_mode="Markdown")
+    except Exception:
+        await callback.message.answer(text, reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang, error_count=p_err_cnt), parse_mode="Markdown")
+    await callback.answer()
+
+
+async def _render_provider_errors_view(provider_id: int = None, lang: str = 'ar'):
+    import html as _html
+    from database import get_recent_provider_errors, get_provider, classify_provider_error
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    errors = await get_recent_provider_errors(limit=12, provider_id=provider_id)
+    prov_obj = await get_provider(provider_id) if provider_id is not None else None
+    prov_title = None
+    if prov_obj:
+        pd = dict(prov_obj)
+        prov_title = pd.get("store_name") or pd.get("base_url") or f"#{provider_id}"
+
+    action_map = {
+        "purchase": "🛒 شراء بوت",
+        "api_purchase": "🔌 شراء API",
+        "preorder": "⏳ حجز مسبق",
+        "catalog_sync": "🔄 مزامنة",
+        "pull_products": "📥 سحب منتجات",
+        "price_check": "💲 فحص سعر",
+    }
+
+    if provider_id is not None:
+        header = (
+            f"🚨 <b>سجل أخطاء المزود: {_html.escape(str(prov_title or f'#{provider_id}'))} (#{provider_id})</b>\n"
+            f"──────────────────────"
+        )
+    else:
+        header = (
+            "🚨 <b>سجل أخطاء جميع المزودين (آخر 12 خطأ)</b>\n"
+            "──────────────────────"
+        )
+
+    if not errors:
+        empty_txt = (
+            "✅ لا توجد أي أخطاء مسجلة حالياً! جميع المزودين يعملون بشكل طبيعي."
+            if lang == 'ar' else
+            "✅ No recorded provider errors! All providers are operating normally."
+        )
+        body = f"{header}\n\n{empty_txt}"
+    else:
+        blocks = []
+        for idx, er in enumerate(errors, 1):
+            pid_num = er.get("provider_id")
+            pname = _html.escape(str(er.get("provider_name") or f"Provider #{pid_num}"))
+            act = action_map.get(er.get("action"), str(er.get("action") or ""))
+            cause = _html.escape(classify_provider_error(er.get("error_message", "")))
+            ts = _html.escape(str(er.get("created_at") or "")[:19])
+            prod_part = ""
+            if er.get("product_name") or er.get("product_id") is not None:
+                p_nm = _html.escape(str(er.get("product_name") or "Product"))
+                prod_part = f"\n   🛍️ <b>المنتج:</b> {p_nm} (<code>#{er.get('product_id')}</code>)"
+                if er.get("provider_product_id"):
+                    prod_part += f" | كود المزود: <code>{_html.escape(str(er.get('provider_product_id')))}</code>"
+            short_err = _html.escape(str(er.get("error_message") or "")[:160])
+            blocks.append(
+                f"<b>{idx}. 🔌 {pname}</b> (<code>#{pid_num}</code>) — {act}\n"
+                f"   🕒 <code>{ts}</code> | {cause}{prod_part}\n"
+                f"   ❌ <code>{short_err}</code>"
+            )
+        joined = "\n\n".join(blocks)
+        if len(joined) > 3500:
+            joined = joined[:3500] + "\n..."
+        body = f"{header}\n\n{joined}"
+
+    kb = InlineKeyboardBuilder()
+    # Add 1-click quick jump buttons to failing providers (up to 4 distinct providers)
+    if provider_id is None and errors:
+        seen_pids = []
+        for er in errors:
+            ep_id = er.get("provider_id")
+            if ep_id is not None and ep_id not in seen_pids:
+                seen_pids.append(ep_id)
+                ep_name = str(er.get("provider_name") or f"#{ep_id}")
+                short_n = (ep_name[:26] + "…") if len(ep_name) > 27 else ep_name
+                kb.button(text=f"🔌 فتح: {short_n} (#{ep_id})", callback_data=f"admin_prov_manage_{ep_id}")
+                if len(seen_pids) >= 4:
+                    break
+
+    ref_cb = f"admin_prov_errors_{provider_id}" if provider_id is not None else "admin_prov_errors_all"
+    clr_cb = f"admin_prov_errors_clear_{provider_id}" if provider_id is not None else "admin_prov_errors_clear_all"
+    back_cb = f"admin_prov_manage_{provider_id}" if provider_id is not None else "admin_pull_external"
+
+    kb.button(text="🔄 تحديث / Refresh", callback_data=ref_cb)
+    if errors:
+        kb.button(text="🧹 مسح السجل / Clear Log", callback_data=clr_cb)
+    kb.button(text="🔙 رجوع / Back", callback_data=back_cb)
+    kb.adjust(1)
+    return body, kb.as_markup()
+
+
+@router.callback_query(F.data.startswith("admin_prov_errors_clear_"))
+async def cb_admin_prov_errors_clear(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    from database import clear_provider_errors
+    raw = callback.data.replace("admin_prov_errors_clear_", "")
+    prov_id = int(raw) if raw.isdigit() else None
+    deleted = await clear_provider_errors(provider_id=prov_id)
+    await callback.answer(f"🧹 تم مسح {deleted} سجل" if lang == 'ar' else f"🧹 Cleared {deleted} log(s)", show_alert=False)
+    body, kb = await _render_provider_errors_view(provider_id=prov_id, lang=lang)
+    try:
+        await callback.message.edit_text(body, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        await callback.message.answer(body, reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("admin_prov_errors_"))
+async def cb_admin_prov_errors(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    raw = callback.data.replace("admin_prov_errors_", "")
+    if raw.startswith("clear_"):
+        return
+    prov_id = int(raw) if raw.isdigit() else None
+    body, kb = await _render_provider_errors_view(provider_id=prov_id, lang=lang)
+    try:
+        await callback.message.edit_text(body, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        await callback.message.answer(body, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 def _build_field_mapping_text(prov_dict: dict, mapping: dict, lang: str = 'en') -> str:
@@ -4268,13 +4642,14 @@ async def cb_admin_prov_delconfirm(callback: CallbackQuery, lang='en'):
         return
 
     provider_id = int(callback.data.replace("admin_prov_delconfirm_", ""))
-    from database import delete_provider, get_providers
+    from database import delete_provider, get_providers, get_provider_error_counts_since
     await delete_provider(provider_id)
     await callback.answer("✅ Provider deleted successfully!", show_alert=True)
 
     providers = await get_providers()
+    error_counts = await get_provider_error_counts_since(24)
     text = get_text('prov_list_title', lang)
-    await callback.message.edit_text(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang), parse_mode="Markdown")
+    await callback.message.edit_text(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang, error_counts=error_counts), parse_mode="Markdown")
 
 @router.callback_query(F.data.startswith("admin_prov_editkey_"))
 async def cb_admin_prov_edit_key(callback: CallbackQuery, state: FSMContext, lang='en'):
@@ -4376,7 +4751,8 @@ async def cb_admin_prov_pull(callback: CallbackQuery, state: FSMContext, lang='e
         return
         
     prov_dict = dict(prov)
-    await callback.message.edit_text("⏳ Fetching products from provider bot...")
+    prov_display = prov_dict.get('store_name') or prov_dict.get('base_url') or f"#{provider_id}"
+    await callback.message.edit_text(f"⏳ Fetching products from {prov_display} (#{provider_id})...")
     try:
         # Use cached catalog when fresh (< 3 min) to avoid rate limits & hangs; timeout at 25s
         products = await fetch_provider_products(
@@ -4388,9 +4764,21 @@ async def cb_admin_prov_pull(callback: CallbackQuery, state: FSMContext, lang='e
         )
         
         if products is None:
+            from database import log_provider_error
+            await log_provider_error(
+                provider_id=provider_id,
+                action="pull_products",
+                error_message="Failed to fetch products (timeout, 429 rate limit, or connection/auth error).",
+                user_id=callback.from_user.id,
+                provider_name=prov_display,
+                provider_url=prov_dict.get('base_url'),
+            )
             await callback.message.edit_text(
-                "❌ Failed to fetch products from provider bot (timeout or connection error). Please make sure the URL/API key are correct or try again in a moment.",
-                reply_markup=keyboards.get_admin_back_keyboard(lang)
+                f"❌ Failed to fetch products from provider `{prov_display}` (`#{provider_id}`).\n"
+                f"🌐 `{prov_dict.get('base_url')}`\n\n"
+                f"Possible timeout, rate limit (429), or invalid API key. Please check provider or try again in a moment.",
+                reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang),
+                parse_mode="Markdown"
             )
         elif len(products) == 0:
             empty_msg = {
@@ -4404,10 +4792,19 @@ async def cb_admin_prov_pull(callback: CallbackQuery, state: FSMContext, lang='e
             await callback.message.edit_text(get_text('prov_select_product', lang), reply_markup=keyboards.get_provider_products_keyboard(products, lang))
     except Exception as e:
         logger.error(f"Error in cb_admin_prov_pull for provider {provider_id}: {e}")
+        from database import log_provider_error
+        await log_provider_error(
+            provider_id=provider_id,
+            action="pull_products",
+            error_message=f"{type(e).__name__}: {e}",
+            user_id=callback.from_user.id,
+            provider_name=prov_display,
+            provider_url=prov_dict.get('base_url'),
+        )
         try:
             await callback.message.edit_text(
-                f"❌ Error loading provider products: {e}",
-                reply_markup=keyboards.get_admin_back_keyboard(lang)
+                f"❌ Error loading products from {prov_display} (#{provider_id}): {e}",
+                reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang)
             )
         except Exception:
             pass
@@ -4764,11 +5161,12 @@ async def msg_admin_pull_external(message: Message, state: FSMContext, lang='en'
     if not is_user_admin(message.from_user.id):
         return
         
-    from database import get_providers
+    from database import get_providers, get_provider_error_counts_since
     providers = await get_providers()
+    error_counts = await get_provider_error_counts_since(24)
     
     text = get_text('prov_list_title', lang)
-    await message.answer(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang), parse_mode="Markdown")
+    await message.answer(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang, error_counts=error_counts), parse_mode="Markdown")
 
 # --- Admin Pre-orders Management Handlers ---
 @router.message(F.text.in_([

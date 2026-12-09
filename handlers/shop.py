@@ -756,29 +756,55 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
             return
         
         # Send instant high-priority notification to admins about delivery error / provider failure
+        # Always include exact Provider Name + #ID + URL + 1-click button to manage that provider!
         admin_username = "admin"
         user_info = f"{message.from_user.first_name}"
         if message.from_user.username:
             user_info += f" (@{message.from_user.username})"
         prod_title = get_product_name(product, 'en')
-        
-        clean_err_msg = str(err_msg).replace('`', "'")
-        admin_alert = (
-            f"🚨 *DELIVERY ERROR ALERT! (Action Required)*\n\n"
-            f"👤 *User:* {user_info} (`{user_id}`)\n"
-            f"🛍️ *Product:* `{prod_title}` (ID: `{product_id}`)\n"
-            f"🔢 *Quantity Requested:* `{qty}`\n"
-            f"💵 *Total Price:* `${price_to_pay:.2f} USD`\n"
-            f"❌ *Error Details:* `{clean_err_msg}`\n\n"
-            f"⚠️ *Note:* Please review this order and deliver manually or check stock if needed."
-        )
-        from database import get_admin_ids
-        admin_ids = await get_admin_ids()
-        for admin_id in admin_ids:
+        prod_dict = dict(product) if product else {}
+        prod_provider_id = prod_dict.get('provider_id')
+        prod_ext_id = prod_dict.get('provider_product_id')
+
+        is_user_bal_err = (err_msg.strip().lower() == "insufficient balance")
+
+        if prod_provider_id is not None and not is_user_bal_err:
+            from database import notify_admins_provider_error
             try:
-                await send_message_with_retry(bot.send_message, chat_id=admin_id, text=admin_alert, parse_mode="Markdown")
+                await notify_admins_provider_error(
+                    bot=bot,
+                    provider_id=prod_provider_id,
+                    action="purchase",
+                    error_message=err_msg,
+                    product_id=product_id,
+                    product_name=prod_title,
+                    provider_product_id=prod_ext_id,
+                    user_id=user_id,
+                    user_info=user_info,
+                    qty=qty,
+                    total_price=price_to_pay,
+                    send_telegram_alert=True,
+                )
             except Exception as ae:
-                logger.warning(f"Could not send delivery error alert to admin {admin_id}: {ae}")
+                logger.warning(f"Could not send provider delivery error alert: {ae}")
+        elif not is_user_bal_err:
+            clean_err_msg = str(err_msg).replace('`', "'")
+            admin_alert = (
+                f"🚨 *DELIVERY ERROR ALERT! (Action Required)*\n\n"
+                f"👤 *User:* {user_info} (`{user_id}`)\n"
+                f"🛍️ *Product:* `{prod_title}` (ID: `{product_id}` — Local Stock)\n"
+                f"🔢 *Quantity Requested:* `{qty}`\n"
+                f"💵 *Total Price:* `${price_to_pay:.2f} USD`\n"
+                f"❌ *Error Details:* `{clean_err_msg}`\n\n"
+                f"⚠️ *Note:* Please review this order and deliver manually or check stock if needed."
+            )
+            from database import get_admin_ids
+            admin_ids = await get_admin_ids()
+            for admin_id in admin_ids:
+                try:
+                    await send_message_with_retry(bot.send_message, chat_id=admin_id, text=admin_alert, parse_mode="Markdown")
+                except Exception as ae:
+                    logger.warning(f"Could not send delivery error alert to admin {admin_id}: {ae}")
                 
         if err_msg.startswith("PRICE_CHANGED:"):
             parts_pc = err_msg.split(":")

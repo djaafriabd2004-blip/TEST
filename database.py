@@ -264,6 +264,23 @@ async def db_init():
             store_name TEXT
         );
         """)
+
+        # Provider Errors / Diagnostics Log Table
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS provider_errors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider_id INTEGER,
+            provider_name TEXT,
+            provider_url TEXT,
+            action TEXT NOT NULL,
+            product_id INTEGER,
+            product_name TEXT,
+            provider_product_id TEXT,
+            user_id INTEGER,
+            error_message TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
         
         # Pre-orders Table
         await db.execute("""
@@ -317,6 +334,10 @@ async def db_init():
             'xrocket_use_testnet': '0',
             'xrocket_enabled': '1',
             'api_domain': '',
+            'auto_catalog_post_enabled': '1',
+            'auto_catalog_post_hours': '5',
+            'auto_catalog_post_target': 'channel',
+            'auto_catalog_last_post_ts': '0',
             'binance_api_proxy': '',
             'binance_api_base_url': 'https://api.binance.com',
             'binance_pay_base_url': 'https://bpay.binanceapi.com',
@@ -792,6 +813,291 @@ async def update_provider_field_mapping(provider_id: int, mapping: Dict[str, str
         await db.commit()
     invalidate_provider_stock_cache(provider_id=provider_id)
 
+
+# Provider Diagnostics & Error Alerts Helpers
+_PROVIDER_ERROR_ALERT_LAST_SENT: Dict[tuple, float] = {}
+_PROVIDER_BG_ALERT_COOLDOWN_SEC = 900.0  # 15 minutes per (provider_id, action) for background alerts
+
+
+def format_provider_label(prov) -> str:
+    if not prov:
+        return "Unknown Provider"
+    p = dict(prov) if not isinstance(prov, dict) else prov
+    pid = p.get("id")
+    name = (p.get("store_name") or "").strip()
+    url = str(p.get("base_url") or "").replace("https://", "").replace("http://", "").strip()
+    base_label = name or url or f"Provider #{pid}"
+    return f"{base_label} (#{pid})" if pid is not None else base_label
+
+
+def classify_provider_error(err_msg: str) -> str:
+    low = str(err_msg or "").lower()
+    if any(k in low for k in ("balance", "insufficient fund", "credit", "402")):
+        return "💰 رصيد غير كافٍ لدى المزود (Insufficient Balance)"
+    if any(k in low for k in ("401", "403", "unauthorized", "invalid api", "api key", "revoked", "auth")):
+        return "🔑 خطأ مفتاح API أو صلاحية (Auth Error)"
+    if any(k in low for k in ("429", "rate limit", "too many request")):
+        return "🚦 تجاوز حد الطلبات (429 Rate Limit)"
+    if any(k in low for k in ("timeout", "timed out", "cannot connect", "connector", "connection", "502", "503", "504")):
+        return "⏱️ انقطاع أو بطء اتصال بالمزود (Timeout/Down)"
+    if any(k in low for k in ("out of stock", "no stock", "depleted", "insufficient items", "accounts available")):
+        return "📦 نفاد المخزون لدى المزود (Out of Stock)"
+    if any(k in low for k in ("email", "account required")):
+        return "📧 المنتج يتطلب إيميل/حساب تفعيل (Email Required)"
+    if "price_changed" in low:
+        return "💲 تغيّر سعر المنتج لدى المزود (Price Changed)"
+    return "❌ خطأ من المزود (Provider Error)"
+
+
+async def log_provider_error(
+    provider_id: Optional[int],
+    action: str,
+    error_message: str,
+    product_id: Optional[int] = None,
+    product_name: Optional[str] = None,
+    provider_product_id: Optional[Any] = None,
+    user_id: Optional[int] = None,
+    provider_name: Optional[str] = None,
+    provider_url: Optional[str] = None,
+) -> Optional[int]:
+    """
+    Records a provider-related error in SQLite `provider_errors` and keeps the table bounded (latest 250 rows).
+    """
+    try:
+        p_name = provider_name
+        p_url = provider_url
+        if provider_id is not None and (not p_name or not p_url):
+            prov = await get_provider(int(provider_id))
+            if prov:
+                prov_d = dict(prov)
+                p_name = p_name or prov_d.get("store_name") or str(prov_d.get("base_url") or "").replace("https://", "").replace("http://", "")
+                p_url = p_url or prov_d.get("base_url")
+
+        err_clean = str(error_message or "Unknown error").strip()[:1000]
+        prov_pid_str = str(provider_product_id).strip() if provider_product_id is not None else None
+
+        async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+            await db.execute("PRAGMA busy_timeout = 30000;")
+            cur = await db.execute(
+                """
+                INSERT INTO provider_errors (
+                    provider_id, provider_name, provider_url, action,
+                    product_id, product_name, provider_product_id, user_id, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    int(provider_id) if provider_id is not None else None,
+                    p_name,
+                    p_url,
+                    str(action or "unknown"),
+                    int(product_id) if product_id is not None else None,
+                    product_name,
+                    prov_pid_str,
+                    int(user_id) if user_id is not None else None,
+                    err_clean,
+                ),
+            )
+            row_id = cur.lastrowid
+            # Keep table lightweight (latest 250 incidents)
+            await db.execute(
+                "DELETE FROM provider_errors WHERE id NOT IN (SELECT id FROM provider_errors ORDER BY id DESC LIMIT 250);"
+            )
+            await db.commit()
+            return row_id
+    except Exception as e:
+        logger.debug(f"log_provider_error failed: {e}")
+        return None
+
+
+async def get_recent_provider_errors(limit: int = 15, provider_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+        if provider_id is not None:
+            async with db.execute(
+                "SELECT * FROM provider_errors WHERE provider_id = ? ORDER BY id DESC LIMIT ?;",
+                (int(provider_id), int(limit)),
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
+        async with db.execute(
+            "SELECT * FROM provider_errors ORDER BY id DESC LIMIT ?;",
+            (int(limit),),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_provider_error_counts_since(hours: int = 24) -> Dict[int, int]:
+    """Returns {provider_id: error_count} for errors recorded in the last `hours` hours."""
+    counts: Dict[int, int] = {}
+    try:
+        async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+            await db.execute("PRAGMA busy_timeout = 30000;")
+            async with db.execute(
+                """
+                SELECT provider_id, COUNT(*)
+                FROM provider_errors
+                WHERE provider_id IS NOT NULL
+                  AND datetime(created_at) >= datetime('now', ?)
+                GROUP BY provider_id;
+                """,
+                (f"-{int(hours)} hours",),
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row[0] is not None:
+                        counts[int(row[0])] = int(row[1])
+    except Exception as e:
+        logger.debug(f"get_provider_error_counts_since failed: {e}")
+    return counts
+
+
+async def get_provider_linked_products_count(provider_id: int) -> int:
+    try:
+        async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+            await db.execute("PRAGMA busy_timeout = 30000;")
+            async with db.execute(
+                "SELECT COUNT(*) FROM products WHERE provider_id = ?;",
+                (int(provider_id),),
+            ) as cur:
+                row = await cur.fetchone()
+                return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
+async def clear_provider_errors(provider_id: Optional[int] = None) -> int:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        if provider_id is not None:
+            cur = await db.execute("DELETE FROM provider_errors WHERE provider_id = ?;", (int(provider_id),))
+        else:
+            cur = await db.execute("DELETE FROM provider_errors;")
+        await db.commit()
+        return cur.rowcount
+
+
+async def notify_admins_provider_error(
+    bot,
+    provider_id: Optional[int],
+    action: str,
+    error_message: str,
+    product_id: Optional[int] = None,
+    product_name: Optional[str] = None,
+    provider_product_id: Optional[Any] = None,
+    user_id: Optional[int] = None,
+    user_info: Optional[str] = None,
+    qty: Optional[int] = None,
+    total_price: Optional[float] = None,
+    send_telegram_alert: bool = True,
+):
+    """
+    Logs a provider error to SQLite and optionally alerts admins on Telegram with exact
+    provider name, #ID, URL, product details, error classification, and 1-click button
+    to open that provider's management screen.
+    """
+    import html as _html
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    prov = await get_provider(int(provider_id)) if provider_id is not None else None
+    prov_d = dict(prov) if prov else {}
+    p_name = prov_d.get("store_name") or str(prov_d.get("base_url") or "").replace("https://", "").replace("http://", "") or (f"Provider #{provider_id}" if provider_id is not None else "Unknown Provider")
+    p_url = prov_d.get("base_url") or ""
+
+    await log_provider_error(
+        provider_id=provider_id,
+        action=action,
+        error_message=error_message,
+        product_id=product_id,
+        product_name=product_name,
+        provider_product_id=provider_product_id,
+        user_id=user_id,
+        provider_name=p_name,
+        provider_url=p_url,
+    )
+
+    if not send_telegram_alert or not bot:
+        return
+
+    # Throttle background/non-purchase alerts so admins never get spammed every minute
+    is_realtime_purchase = action in ("purchase", "api_purchase")
+    if not is_realtime_purchase:
+        throttle_key = (provider_id, action)
+        now_ts = time.time()
+        if (now_ts - _PROVIDER_ERROR_ALERT_LAST_SENT.get(throttle_key, 0.0)) < _PROVIDER_BG_ALERT_COOLDOWN_SEC:
+            return
+        _PROVIDER_ERROR_ALERT_LAST_SENT[throttle_key] = now_ts
+
+    action_labels = {
+        "purchase": "🛒 شراء من البوت (Bot Purchase)",
+        "api_purchase": "🔌 شراء عبر API (Reseller API Order)",
+        "preorder": "⏳ تنفيذ حجز مسبق (Pre-Order)",
+        "catalog_sync": "🔄 مزامنة كتالوج المزود (Catalog Sync)",
+        "pull_products": "📥 سحب منتجات المزود (Pull Products)",
+        "price_check": "💲 فحص السعر المباشر (Live Price)",
+    }
+    action_label = action_labels.get(action, action)
+    cause_label = classify_provider_error(error_message)
+
+    lines = [
+        "🚨 <b>تنبيه خطأ في مزود (Provider Alert)</b>",
+        "",
+        f"🔌 <b>المزود:</b> <code>{_html.escape(str(p_name))}</code>" + (f" (<b>#{provider_id}</b>)" if provider_id is not None else ""),
+    ]
+    if p_url:
+        lines.append(f"🌐 <b>الرابط:</b> <code>{_html.escape(str(p_url))}</code>")
+    lines.append(f"⚡ <b>العملية:</b> {_html.escape(action_label)}")
+    lines.append(f"🏷️ <b>التصنيف:</b> {_html.escape(cause_label)}")
+
+    if product_name or product_id is not None:
+        prod_line = f"🛍️ <b>المنتج:</b> <code>{_html.escape(str(product_name or 'Product'))}</code>"
+        if product_id is not None:
+            prod_line += f" (ID: <code>{product_id}</code>"
+            if provider_product_id is not None:
+                prod_line += f" | كود المزود: <code>{_html.escape(str(provider_product_id))}</code>"
+            prod_line += ")"
+        lines.append(prod_line)
+
+    if user_info or user_id is not None:
+        u_txt = _html.escape(str(user_info)) if user_info else f"User"
+        if user_id is not None:
+            u_txt += f" (<code>{user_id}</code>)"
+        lines.append(f"👤 <b>المشتري:</b> {u_txt}")
+
+    if qty is not None:
+        q_line = f"🔢 <b>الكمية:</b> <code>{qty}</code>"
+        if total_price is not None:
+            q_line += f" | 💵 <b>الإجمالي:</b> <code>${float(total_price):.2f}</code>"
+        lines.append(q_line)
+
+    err_escaped = _html.escape(str(error_message or "Unknown error")[:600])
+    lines.append(f"\n❌ <b>تفاصيل الخطأ:</b>\n<blockquote expandable><code>{err_escaped}</code></blockquote>")
+
+    alert_text = "\n".join(lines)
+
+    kb = InlineKeyboardBuilder()
+    if provider_id is not None:
+        short_p = (str(p_name)[:28] + "…") if len(str(p_name)) > 29 else str(p_name)
+        kb.button(text=f"🔌 إدارة: {short_p}", callback_data=f"admin_prov_manage_{provider_id}")
+        kb.button(text="🚨 أخطاء هذا المزود", callback_data=f"admin_prov_errors_{provider_id}")
+    kb.button(text="📋 كل أخطاء المزودين", callback_data="admin_prov_errors_all")
+    kb.adjust(1)
+
+    try:
+        from utils import send_message_with_retry
+        admin_ids = await get_admin_ids()
+        for admin_id in admin_ids:
+            try:
+                await send_message_with_retry(
+                    bot.send_message,
+                    chat_id=admin_id,
+                    text=alert_text,
+                    reply_markup=kb.as_markup(),
+                    parse_mode="HTML",
+                )
+            except Exception as send_err:
+                logger.warning(f"Failed sending provider alert to admin {admin_id}: {send_err}")
+    except Exception as outer_err:
+        logger.debug(f"notify_admins_provider_error dispatch failed: {outer_err}")
+
 async def add_imported_product(
     name_ar, name_en, name_ru, description_ar, description_en, description_ru,
     price, custom_emoji_id, provider_id, provider_product_id,
@@ -1000,6 +1306,7 @@ async def _fetch_provider_catalog_singleflight(
     force_refresh: bool = False,
     wait_timeout: float = 4.0,
     internal_timeout: float = 45.0,
+    bot=None,
 ):
     """
     Runs at most ONE bulk fetch_catalog() per provider_id concurrently, protected by
@@ -1025,12 +1332,27 @@ async def _fetch_provider_catalog_singleflight(
                 res = await asyncio.wait_for(coro, timeout=internal_timeout)
                 if res is None:
                     _PROVIDER_FAIL_COOLDOWN_UNTIL[pr_id] = time.time() + PROVIDER_FAIL_COOLDOWN_SEC
+                    await notify_admins_provider_error(
+                        bot=bot,
+                        provider_id=pr_id,
+                        action="catalog_sync",
+                        error_message="Catalog fetch returned empty/None (possible 429 rate limit, auth error, or provider outage).",
+                        send_telegram_alert=bool(bot),
+                    )
                 else:
                     _PROVIDER_FAIL_COOLDOWN_UNTIL.pop(pr_id, None)
                 return res
             except Exception as err:
                 _PROVIDER_FAIL_COOLDOWN_UNTIL[pr_id] = time.time() + PROVIDER_FAIL_COOLDOWN_SEC
-                logger.warning(f"Detached bulk catalog fetch failed for provider {pr_id}: {type(err).__name__}: {err}")
+                err_txt = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+                logger.warning(f"Detached bulk catalog fetch failed for provider {pr_id}: {err_txt}")
+                await notify_admins_provider_error(
+                    bot=bot,
+                    provider_id=pr_id,
+                    action="catalog_sync",
+                    error_message=err_txt,
+                    send_telegram_alert=bool(bot),
+                )
                 return None
             finally:
                 if _PROVIDER_CATALOG_FETCH_TASKS.get(pr_id) is asyncio.current_task():
@@ -1387,6 +1709,7 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
                 force_refresh=force_refresh,
                 wait_timeout=wait_sec,
                 internal_timeout=45.0,
+                bot=bot,
             )
             if catalog_products is None and use_cache and not force_refresh:
                 # If detached fetch is still running on cold cache, ensure 1 background sync populates _PROVIDER_STOCK_CACHE
@@ -1603,7 +1926,17 @@ async def _buy_product_internal(user_id, product_id, quantity=1, skip_balance_ch
             try:
                 live_cost = await asyncio.wait_for(adapter.fetch_live_product_price(prov_pid, remaining_qty), timeout=7.0)
             except Exception as e:
-                logger.warning(f"Failed to fetch live product price for {product_id}: {e}")
+                err_txt = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                logger.warning(f"Failed to fetch live product price for {product_id} (provider #{product['provider_id']}): {err_txt}")
+                await log_provider_error(
+                    provider_id=product['provider_id'],
+                    action="price_check",
+                    error_message=err_txt,
+                    product_id=product_id,
+                    product_name=prod_dict.get('name_en') or prod_dict.get('name_ar'),
+                    provider_product_id=prov_pid,
+                    user_id=user_id,
+                )
                 live_cost = None
 
             if live_cost is not None and live_cost > 0:
@@ -2062,6 +2395,23 @@ async def process_pending_pre_orders(bot, product_id):
                     
             except Exception as e:
                 logger.error(f"Failed to fulfill pre-order {po_id}: {e}")
+                try:
+                    prod_row_err = await get_product(product_id)
+                    if prod_row_err and prod_row_err['provider_id'] is not None:
+                        await notify_admins_provider_error(
+                            bot=bot,
+                            provider_id=prod_row_err['provider_id'],
+                            action="preorder",
+                            error_message=str(e),
+                            product_id=product_id,
+                            product_name=prod_row_err['name_en'] or prod_row_err['name_ar'],
+                            provider_product_id=prod_row_err['provider_product_id'],
+                            user_id=po_user_id,
+                            qty=po_qty,
+                            send_telegram_alert=True,
+                        )
+                except Exception:
+                    pass
                 continue
                 
             await asyncio.sleep(0.5)

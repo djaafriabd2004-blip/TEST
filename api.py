@@ -460,6 +460,34 @@ async def buy_api(request):
                 "current_unit_price": curr_p,
                 "previous_unit_price": prev_p
             }, status=409)
+
+        # Notify admins with exact provider identity if a provider-backed API order failed
+        try:
+            prod_d = dict(product) if product else {}
+            prov_id = prod_d.get("provider_id")
+            if prov_id is not None and err_str.strip().lower() != "insufficient balance":
+                from database import notify_admins_provider_error
+                user_d = dict(user) if user else {}
+                u_label = user_d.get("first_name") or "API Reseller"
+                if user_d.get("username"):
+                    u_label += f" (@{user_d['username']})"
+                bot_inst = request.app.get("bot")
+                asyncio.create_task(notify_admins_provider_error(
+                    bot=bot_inst,
+                    provider_id=prov_id,
+                    action="api_purchase",
+                    error_message=err_str,
+                    product_id=product_id,
+                    product_name=prod_d.get("name_en") or prod_d.get("name_ar"),
+                    provider_product_id=prod_d.get("provider_product_id"),
+                    user_id=user_id,
+                    user_info=u_label,
+                    qty=quantity,
+                    send_telegram_alert=True,
+                ))
+        except Exception as alert_err:
+            logger.debug(f"API provider error alert dispatch skipped: {alert_err}")
+
         return web.json_response({"ok": False, "error": err_str}, status=400)
 
 def create_api_app(bot) -> web.Application:

@@ -28,6 +28,7 @@ def is_menu_button_text(text: str) -> bool:
         "✏️ Edit Store Name", "✏️ تعديل اسم المتجر", "✏️ Изменить имя магазина",
         "🎨 Button Emojis", "🎨 إيموجيات الأزرار", "🎨 Эмодзи кнопок",
         "🔌 Pull External Product", "🔌 سحب منتج خارجي", "🔌 Импорт товара",
+        "📋 قائمة المنتجات المتوفرة", "📋 Available Products Post", "📋 Каталог в наличии",
         "🔙 Back to Main Menu", "🔙 العودة للقائمة الرئيسية", "🔙 Главное меню",
         "🔙 Back", "🔙 Back to Admin Panel", "🔙 Cancel", "🔙 رجوع", "🔙 إلغاء",
         "/start", "/menu", "/admin"

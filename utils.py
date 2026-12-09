@@ -810,6 +810,322 @@ async def start_auto_sales_proof_loop(bot):
             proof_logger.error(f"Error in auto sales proof loop: {e}")
             await asyncio.sleep(60)
 
+
+async def build_available_products_messages(
+    bot_username: str = "",
+    lang: str = "ar",
+    refresh_stock: bool = False,
+):
+    """
+    Generates a clean, ready-to-publish HTML catalog message (automatically chunked under
+    Telegram's 4096-char limit) listing all currently IN-STOCK products with their live prices.
+    Returns (messages_list, available_count).
+    """
+    from database import get_products, get_categories, get_all_stock_counts, get_setting
+
+    store_name = (await get_setting("store_name", "Digital Store") or "Digital Store").strip()
+    products = await get_products()
+    if not products:
+        return [], 0
+
+    stock_map = await get_all_stock_counts(products, use_cache=not refresh_stock, force_refresh=refresh_stock)
+    avail_items = []
+    for raw_p in products:
+        p = dict(raw_p) if not isinstance(raw_p, dict) else raw_p
+        pid = p.get("id")
+        cnt = int(stock_map.get(pid, 0) or 0)
+        if cnt <= 0:
+            continue
+        unit_p = float(get_product_unit_price(p, 1) or p.get("price") or 0.0)
+        name_txt = (
+            p.get(f"name_{lang}")
+            or p.get("name_en")
+            or p.get("name_ar")
+            or f"Product #{pid}"
+        ).strip()
+        avail_items.append({
+            "id": pid,
+            "name": name_txt,
+            "price": unit_p,
+            "stock": cnt,
+            "category_id": p.get("category_id"),
+            "sort_order": int(p.get("sort_order") or 0),
+        })
+
+    if not avail_items:
+        return [], 0
+
+    categories = await get_categories()
+    cat_map = {}
+    cat_order = []
+    for c in (categories or []):
+        cd = dict(c)
+        cid = cd["id"]
+        c_emoji = (cd.get("icon_emoji") or "📂").strip()
+        c_name = (cd.get(f"name_{lang}") or cd.get("name_en") or cd.get("name_ar") or f"Category #{cid}").strip()
+        cat_map[cid] = f"{c_emoji} <b>{html.escape(c_name)}</b>"
+        cat_order.append(cid)
+
+    # Organize lines grouped by category (if categories exist), else sorted neatly
+    def _item_sort_key(it):
+        return (it["sort_order"], it["name"].casefold())
+
+    def _format_item_line(it) -> str:
+        safe_name = html.escape(it["name"])
+        price_s = f"${it['price']:.2f}"
+        stock_s = "♾️" if it["stock"] >= 999 else f"<code>{it['stock']}</code>"
+        return f"▫️ <b>{safe_name}</b> — 💵 <code>{price_s}</code> | 📦 {stock_s}"
+
+    body_lines = []
+    used_cat_ids = {it["category_id"] for it in avail_items if it["category_id"] in cat_map}
+    if used_cat_ids:
+        for cid in cat_order:
+            group = sorted([it for it in avail_items if it["category_id"] == cid], key=_item_sort_key)
+            if not group:
+                continue
+            body_lines.append(f"\n{cat_map[cid]}")
+            for it in group:
+                body_lines.append(_format_item_line(it))
+        uncat = sorted([it for it in avail_items if it["category_id"] not in cat_map], key=_item_sort_key)
+        if uncat:
+            other_hdr = "📦 <b>منتجات أخرى</b>" if lang == "ar" else "📦 <b>Other Products</b>"
+            body_lines.append(f"\n{other_hdr}")
+            for it in uncat:
+                body_lines.append(_format_item_line(it))
+    else:
+        for it in sorted(avail_items, key=_item_sort_key):
+            body_lines.append(_format_item_line(it))
+
+    safe_store = html.escape(store_name)
+    total_avail = len(avail_items)
+    if lang == "ar":
+        header = (
+            f"🔥 <b>{safe_store} — المنتجات المتوفرة الآن</b> 🔥\n"
+            f"──────────────────────\n"
+            f"📦 <b>إجمالي المتوفر:</b> <code>{total_avail}</code> منتج جاهز للتسليم الفوري\n"
+        )
+        footer = (
+            f"\n──────────────────────\n"
+            f"⚡ <i>تسليم فوري وتلقائي على مدار الساعة 24/7</i>"
+        )
+        if bot_username:
+            footer += f"\n👉 <b>للشراء مباشرة عبر البوت:</b> @{html.escape(bot_username)}"
+    else:
+        header = (
+            f"🔥 <b>{safe_store} — Available Stock &amp; Prices</b> 🔥\n"
+            f"──────────────────────\n"
+            f"📦 <b>In Stock Now:</b> <code>{total_avail}</code> products ready for instant delivery\n"
+        )
+        footer = (
+            f"\n──────────────────────\n"
+            f"⚡ <i>Instant automated delivery 24/7</i>"
+        )
+        if bot_username:
+            footer += f"\n👉 <b>Order directly in our bot:</b> @{html.escape(bot_username)}"
+
+    # Split safely into chunks <= 3700 chars so Telegram 4096 limit is never hit
+    MAX_CHUNK = 3700
+    raw_chunks = []
+    current_lines = []
+    current_len = len(header) + len(footer) + 40
+
+    for line in body_lines:
+        add_len = len(line) + 1
+        if current_lines and (current_len + add_len) > MAX_CHUNK:
+            raw_chunks.append("\n".join(current_lines))
+            current_lines = [line.lstrip("\n")]
+            current_len = len(header) + len(footer) + 40 + len(current_lines[0])
+        else:
+            current_lines.append(line)
+            current_len += add_len
+
+    if current_lines:
+        raw_chunks.append("\n".join(current_lines))
+
+    messages = []
+    total_parts = len(raw_chunks)
+    for idx, chunk_body in enumerate(raw_chunks, 1):
+        part_tag = f" ({idx}/{total_parts})" if total_parts > 1 else ""
+        if idx == 1:
+            part_hdr = header.replace("</b> 🔥\n", f"{part_tag}</b> 🔥\n", 1) if part_tag else header
+        else:
+            part_hdr = f"🔥 <b>{safe_store}{part_tag}</b> 🔥\n──────────────────────\n"
+        part_ftr = footer if idx == total_parts else ""
+        messages.append(f"{part_hdr}{chunk_body.strip()}{part_ftr}")
+
+    return messages, total_avail
+
+
+async def publish_available_products_catalog(
+    bot,
+    target: str = "channel",
+    lang: str = "ar",
+    refresh_stock: bool = False,
+):
+    """
+    Publishes the available products & prices message(s) to:
+    - 'channel': news_channel
+    - 'users': all non-banned bot users
+    - 'both': both news_channel and all bot users
+    Returns a summary dict.
+    """
+    from database import get_setting, get_all_users
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+    bot_username = ""
+    try:
+        me = await bot.get_me()
+        bot_username = me.username or ""
+    except Exception:
+        pass
+
+    messages, avail_count = await build_available_products_messages(
+        bot_username=bot_username,
+        lang=lang,
+        refresh_stock=refresh_stock,
+    )
+    if not messages:
+        return {
+            "ok": False,
+            "reason": "no_available_products",
+            "available_count": 0,
+            "parts": 0,
+            "channel_sent": False,
+            "users_sent": 0,
+            "users_failed": 0,
+            "messages": [],
+        }
+
+    btn_label = "🛍️ تسوق الآن / Shop Now" if lang == "ar" else "🛍️ Shop Now"
+    kb = (
+        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn_label, url=f"https://t.me/{bot_username}")]])
+        if bot_username
+        else None
+    )
+
+    channel_sent = False
+    channel_error = None
+    users_sent = 0
+    users_failed = 0
+
+    if target in ("channel", "both"):
+        news_channel = (await get_setting("news_channel", "") or "").strip()
+        if news_channel and news_channel.lower() != "none":
+            try:
+                for idx, msg_txt in enumerate(messages):
+                    is_last = (idx == len(messages) - 1)
+                    await send_message_with_retry(
+                        bot.send_message,
+                        chat_id=news_channel,
+                        text=msg_txt,
+                        parse_mode="HTML",
+                        reply_markup=(kb if is_last else None),
+                        disable_web_page_preview=True,
+                    )
+                    if not is_last:
+                        await asyncio.sleep(0.5)
+                channel_sent = True
+            except Exception as ch_err:
+                channel_error = str(ch_err)
+                logger.warning(f"Failed publishing available catalog to channel {news_channel}: {ch_err}")
+        else:
+            channel_error = "news_channel_not_configured"
+
+    if target in ("users", "both"):
+        users = await get_all_users()
+        for u in (users or []):
+            uid = u["user_id"]
+            if u["is_banned"] if "is_banned" in u.keys() else False:
+                continue
+            try:
+                for idx, msg_txt in enumerate(messages):
+                    is_last = (idx == len(messages) - 1)
+                    await bot.send_message(
+                        chat_id=uid,
+                        text=msg_txt,
+                        parse_mode="HTML",
+                        reply_markup=(kb if is_last else None),
+                        disable_web_page_preview=True,
+                    )
+                users_sent += 1
+            except Exception:
+                users_failed += 1
+            await asyncio.sleep(0.05)
+
+    return {
+        "ok": bool(channel_sent or users_sent > 0),
+        "available_count": avail_count,
+        "parts": len(messages),
+        "channel_sent": channel_sent,
+        "channel_error": channel_error,
+        "users_sent": users_sent,
+        "users_failed": users_failed,
+        "messages": messages,
+    }
+
+
+async def start_auto_catalog_post_loop(bot):
+    """
+    Background loop that automatically publishes all available in-stock products & prices
+    every N hours (default: 5 hours) to the configured target (news_channel / bot users / both).
+    Persists last post timestamp in settings so Railway restarts never double-post.
+    """
+    import time
+    from database import get_setting, set_setting
+
+    cat_logger = logging.getLogger("auto_catalog_post")
+    cat_logger.info("Auto available-products catalog publish loop initialized (default: every 5 hours).")
+
+    # Wait 90s on boot so provider caches are warm before checking schedule
+    await asyncio.sleep(90)
+
+    while True:
+        try:
+            enabled = (await get_setting("auto_catalog_post_enabled", "1")).strip()
+            if enabled == "1":
+                hours_raw = (await get_setting("auto_catalog_post_hours", "5") or "5").strip()
+                try:
+                    interval_hours = max(0.5, float(hours_raw))
+                except ValueError:
+                    interval_hours = 5.0
+                interval_sec = interval_hours * 3600.0
+
+                target = (await get_setting("auto_catalog_post_target", "channel") or "channel").strip().lower()
+                if target not in ("channel", "users", "both"):
+                    target = "channel"
+
+                last_ts_raw = (await get_setting("auto_catalog_last_post_ts", "0") or "0").strip()
+                try:
+                    last_ts = float(last_ts_raw)
+                except ValueError:
+                    last_ts = 0.0
+
+                now_ts = time.time()
+                if (now_ts - last_ts) >= interval_sec:
+                    # For channel-only mode, skip quietly until news_channel is configured
+                    news_ch = (await get_setting("news_channel", "") or "").strip()
+                    if target == "channel" and (not news_ch or news_ch.lower() == "none"):
+                        pass
+                    else:
+                        res = await publish_available_products_catalog(bot, target=target, lang="ar", refresh_stock=False)
+                        if res.get("ok"):
+                            await set_setting("auto_catalog_last_post_ts", str(int(now_ts)))
+                            cat_logger.info(
+                                "Auto-published available catalog (%s products, %s part(s), target=%s, channel=%s, users=%s)",
+                                res.get("available_count"),
+                                res.get("parts"),
+                                target,
+                                res.get("channel_sent"),
+                                res.get("users_sent"),
+                            )
+                        elif res.get("reason") == "no_available_products":
+                            # Avoid tight retries if store currently has 0 in-stock products
+                            await set_setting("auto_catalog_last_post_ts", str(int(now_ts)))
+        except Exception as e:
+            cat_logger.error(f"Error in auto catalog post loop: {e}")
+
+        await asyncio.sleep(60)
+
 async def get_bot_api_base_url() -> str:
     """
     Dynamically resolves the public base URL of the bot REST API.

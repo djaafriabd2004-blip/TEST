@@ -263,8 +263,9 @@ def get_admin_reply_keyboard(lang='en') -> ReplyKeyboardMarkup:
     builder.button(text=get_text('btn_admin_edit_store_name', lang))
     builder.button(text=get_text('btn_admin_button_emojis', lang))
     builder.button(text=get_text('btn_admin_pull_external', lang))
+    builder.button(text="📋 قائمة المنتجات المتوفرة" if lang == 'ar' else ("📋 Каталог в наличии" if lang == 'ru' else "📋 Available Products Post"))
     builder.button(text=get_text('btn_admin_back_to_menu', lang))
-    builder.adjust(2, 2, 2, 2, 2, 2, 3, 2, 2)
+    builder.adjust(2, 2, 2, 2, 2, 2, 3, 2, 2, 1)
     return builder.as_markup(resize_keyboard=True)
 
 def get_admin_user_balance_keyboard(user_id, lang='en') -> InlineKeyboardMarkup:
@@ -356,6 +357,14 @@ def get_admin_menu_keyboard(lang='en') -> InlineKeyboardMarkup:
     builder.button(text=get_text('btn_admin_button_emojis', lang), callback_data="admin_emoji_settings")
     builder.button(text=get_text('btn_admin_api_keys', lang), callback_data="admin_api_keys")
     builder.button(text=get_text('btn_admin_pull_external', lang), callback_data="admin_pull_external")
+    builder.button(
+        text="📋 قائمة المنتجات المتوفرة" if lang == 'ar' else "📋 Available Products Post",
+        callback_data="admin_generate_catalog_post"
+    )
+    builder.button(
+        text="🚨 أخطاء المزودين" if lang == 'ar' else "🚨 Provider Errors Log",
+        callback_data="admin_prov_errors_all"
+    )
     builder.adjust(2)
     return builder.as_markup()
 
@@ -488,27 +497,44 @@ def get_user_api_key_keyboard(has_key=False, lang='en') -> InlineKeyboardMarkup:
     builder.adjust(1)
     return builder.as_markup()
 
-def get_providers_list_keyboard(providers, lang='en') -> InlineKeyboardMarkup:
+def get_providers_list_keyboard(providers, lang='en', error_counts=None) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    err_map = error_counts if isinstance(error_counts, dict) else {}
+    total_errs = sum(int(v or 0) for v in err_map.values())
     for prov in providers:
         prov_dict = dict(prov)
+        prov_id = prov_dict['id']
         # Display the store name if available, otherwise fallback to domain URL
         if prov_dict.get('store_name'):
             display = prov_dict['store_name']
         else:
             display = prov_dict['base_url'].replace("https://", "").replace("http://", "")
-        builder.button(text=f"🔌 {display}", callback_data=f"admin_prov_manage_{prov_dict['id']}")
+        if error_counts is not None:
+            p_errs = int(err_map.get(prov_id, 0) or 0)
+            badge = f"🔴 ({p_errs})" if p_errs > 0 else "🟢"
+            btn_text = f"{badge} {display}"
+        else:
+            btn_text = f"🔌 {display}"
+        builder.button(text=btn_text, callback_data=f"admin_prov_manage_{prov_id}")
+    err_btn_txt = (
+        f"🚨 سجل أخطاء المزودين ({total_errs})" if lang == 'ar' else f"🚨 Provider Errors Log ({total_errs})"
+    ) if total_errs > 0 else (
+        "🚨 سجل أخطاء المزودين" if lang == 'ar' else "🚨 Provider Errors Log"
+    )
+    builder.button(text=err_btn_txt, callback_data="admin_prov_errors_all")
     builder.button(text=get_text('btn_setup_new_prov', lang) or "➕ Add New Provider", callback_data="admin_prov_setup_new")
     builder.button(text="🔙 Back", callback_data="admin_menu")
     builder.adjust(1)
     return builder.as_markup()
 
-def get_provider_manage_keyboard(provider_id, lang='en') -> InlineKeyboardMarkup:
+def get_provider_manage_keyboard(provider_id, lang='en', error_count: int = 0) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="🔑 Update API Token / تعديل المفتاح", callback_data=f"admin_prov_editkey_{provider_id}")
     builder.button(text="⚙️ Custom Field Mapping / تخصيص الحقول", callback_data=f"admin_prov_map_{provider_id}")
     builder.button(text="🔄 Sync Prices & Stock Now / تحديث الأسعار والمخزون", callback_data=f"admin_prov_sync_{provider_id}")
     builder.button(text="📥 Pull/Import Products", callback_data=f"admin_prov_pull_{provider_id}")
+    err_label = f"🚨 أخطاء هذا المزود ({error_count}) / Provider Errors" if error_count > 0 else "🚨 أخطاء هذا المزود / Provider Errors"
+    builder.button(text=err_label, callback_data=f"admin_prov_errors_{provider_id}")
     builder.button(text="❌ Delete Provider", callback_data=f"admin_prov_delete_{provider_id}")
     builder.button(text="🔙 Back", callback_data="admin_pull_external")
     builder.adjust(1)
