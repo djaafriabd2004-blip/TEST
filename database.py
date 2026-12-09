@@ -627,50 +627,150 @@ async def delete_product(product_id):
     invalidate_provider_stock_cache(product_id)
 
 # Provider Integration Helpers
-async def save_provider(base_url, api_key, store_name=None):
+def _infer_adapter_hint_from_raw_url(raw_url: str) -> Optional[str]:
+    """
+    Preserves path-based adapter hints (e.g. custom domains using /api/reseller/v1,
+    /api/v2/telegram-buyer, /api/user, or /api/reseller) before normalize_provider_url
+    strips those suffixes.
+    """
+    low = str(raw_url or "").strip().lower()
+    if not low:
+        return None
+    if "/api/reseller/v1" in low and "aitoolifystudio" not in low:
+        return "aitoolify"
+    if "/api/v2/telegram-buyer" in low and "canboso" not in low:
+        return "canboso"
+    if "/api/user" in low and "digitalcore" not in low:
+        return "digitalcore"
+    if ("/api/reseller" in low or "/reseller" in low) and "ventebot" not in low and "ventetelegrambot" not in low and "aitoolifystudio" not in low:
+        return "ventebot"
+    return None
+
+
+async def save_provider(base_url, api_key, store_name=None, field_mapping=None, return_meta: bool = False):
+    import json
+    import sqlite3
     from utils import normalize_provider_url
-    base_url = normalize_provider_url(base_url)
-    
-    async with aiosqlite.connect(DB_NAME) as db:
-        # Check if base_url exists
-        async with db.execute("SELECT id FROM providers WHERE base_url = ?;", (base_url,)) as cursor:
-            row = await cursor.fetchone()
-            
-        if row:
+
+    raw_url = str(base_url or "").strip()
+    clean_url = normalize_provider_url(raw_url)
+    clean_key = str(api_key or "").strip()
+    adapter_hint = _infer_adapter_hint_from_raw_url(raw_url)
+
+    extra_map = {}
+    if isinstance(field_mapping, dict):
+        extra_map = {k: str(v).strip() for k, v in field_mapping.items() if v and str(v).strip()}
+    elif isinstance(field_mapping, str) and field_mapping.strip():
+        try:
+            parsed = json.loads(field_mapping)
+            if isinstance(parsed, dict):
+                extra_map = {k: str(v).strip() for k, v in parsed.items() if v and str(v).strip()}
+        except Exception:
+            pass
+    if adapter_hint and "adapter_type" not in extra_map:
+        extra_map["adapter_type"] = adapter_hint
+
+    last_err = None
+    for attempt in range(3):
+        try:
+            async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+                await db.execute("PRAGMA busy_timeout = 30000;")
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    "SELECT id, field_mapping FROM providers WHERE LOWER(TRIM(base_url)) = LOWER(?);",
+                    (clean_url,)
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+                if row:
+                    prov_id = row["id"]
+                    merged_map = {}
+                    if row["field_mapping"]:
+                        try:
+                            existing_map = json.loads(row["field_mapping"])
+                            if isinstance(existing_map, dict):
+                                merged_map.update(existing_map)
+                        except Exception:
+                            pass
+                    if extra_map:
+                        merged_map.update(extra_map)
+                    fm_json = json.dumps(merged_map) if merged_map else row["field_mapping"]
+                    await db.execute(
+                        "UPDATE providers SET base_url = ?, api_key = ?, store_name = ?, field_mapping = ? WHERE id = ?;",
+                        (clean_url, clean_key, store_name, fm_json, prov_id)
+                    )
+                    created = False
+                else:
+                    fm_json = json.dumps(extra_map) if extra_map else None
+                    cursor = await db.execute(
+                        "INSERT INTO providers (base_url, api_key, store_name, field_mapping) VALUES (?, ?, ?, ?);",
+                        (clean_url, clean_key, store_name, fm_json)
+                    )
+                    prov_id = cursor.lastrowid
+                    created = True
+
+                await db.commit()
+                logger.info(
+                    "Saved provider id=%s created=%s base_url=%s store_name=%s",
+                    prov_id, created, clean_url, store_name
+                )
+                return (prov_id, created) if return_meta else prov_id
+        except sqlite3.OperationalError as e:
+            last_err = e
+            if "locked" in str(e).lower() and attempt < 2:
+                await asyncio.sleep(0.4 * (attempt + 1))
+                continue
+            raise
+    if last_err:
+        raise last_err
+
+
+async def update_provider_key(provider_id: int, api_key: str, store_name: Optional[str] = None):
+    clean_key = str(api_key or "").strip()
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        if store_name is not None:
             await db.execute(
                 "UPDATE providers SET api_key = ?, store_name = ? WHERE id = ?;",
-                (api_key, store_name, row[0])
+                (clean_key, store_name, int(provider_id))
             )
         else:
             await db.execute(
-                "INSERT INTO providers (base_url, api_key, store_name) VALUES (?, ?, ?);",
-                (base_url, api_key, store_name)
+                "UPDATE providers SET api_key = ? WHERE id = ?;",
+                (clean_key, int(provider_id))
             )
         await db.commit()
+    invalidate_provider_stock_cache(provider_id=int(provider_id))
+
 
 async def get_providers():
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM providers ORDER BY id ASC;") as cursor:
             return await cursor.fetchall()
 
 async def get_provider(provider_id):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM providers WHERE id = ?;", (provider_id,)) as cursor:
             return await cursor.fetchone()
 
 async def delete_provider(provider_id):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         # Delete all imported products from this provider
         await db.execute("DELETE FROM products WHERE provider_id = ?;", (provider_id,))
         # Delete the provider configuration
         await db.execute("DELETE FROM providers WHERE id = ?;", (provider_id,))
         await db.commit()
+    invalidate_provider_stock_cache(provider_id=int(provider_id))
 
 async def get_provider_field_mapping(provider_id: int) -> Dict[str, str]:
     import json
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT field_mapping FROM providers WHERE id = ?;", (provider_id,)) as cursor:
             row = await cursor.fetchone()
@@ -686,7 +786,8 @@ async def update_provider_field_mapping(provider_id: int, mapping: Dict[str, str
     import json
     clean_map = {k: str(v).strip() for k, v in (mapping or {}).items() if v and str(v).strip()}
     json_str = json.dumps(clean_map) if clean_map else None
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         await db.execute("UPDATE providers SET field_mapping = ? WHERE id = ?;", (json_str, provider_id))
         await db.commit()
     invalidate_provider_stock_cache(provider_id=provider_id)
@@ -698,7 +799,8 @@ async def add_imported_product(
     pricing_type='fixed', margin_value=0.0, min_price=0.0, last_provider_cost=0.0,
     requires_email=0
 ):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         cursor = await db.execute("""
             INSERT INTO products (
                 name_ar, name_en, name_ru, description_ar, description_en, description_ru,
@@ -845,17 +947,109 @@ async def get_product(product_id):
 # Provider Stock & Price Sync Cache Storage & TTL
 _PROVIDER_STOCK_CACHE = {}       # {product_id: (count, timestamp)}
 _PROVIDER_PRICE_SYNC_CACHE = {}  # {product_id: timestamp}
+_PROVIDER_CATALOG_FETCH_TASKS: Dict[int, asyncio.Task] = {}     # Single-flight in-flight catalog fetches per provider_id
+_PROVIDER_BACKGROUND_SYNC_TASKS: Dict[int, asyncio.Task] = {}   # Single-flight background sync tasks per provider_id
+_PROVIDER_FAIL_COOLDOWN_UNTIL: Dict[int, float] = {}            # Cooldown timestamp after failed/rate-limited fetch
 PROVIDER_STOCK_CACHE_TTL = 90    # 90 seconds stock cache
 PROVIDER_PRICE_SYNC_TTL = 45     # 45 seconds single-product price/stock check cache
+PROVIDER_FAIL_COOLDOWN_SEC = 30.0
 
 def invalidate_provider_stock_cache(product_id=None, provider_id=None):
-    global _PROVIDER_STOCK_CACHE, _PROVIDER_PRICE_SYNC_CACHE
+    global _PROVIDER_STOCK_CACHE, _PROVIDER_PRICE_SYNC_CACHE, _PROVIDER_FAIL_COOLDOWN_UNTIL
     if product_id is not None:
         _PROVIDER_STOCK_CACHE.pop(product_id, None)
         _PROVIDER_PRICE_SYNC_CACHE.pop(product_id, None)
+    elif provider_id is not None:
+        _PROVIDER_FAIL_COOLDOWN_UNTIL.pop(int(provider_id), None)
     else:
         _PROVIDER_STOCK_CACHE.clear()
         _PROVIDER_PRICE_SYNC_CACHE.clear()
+        _PROVIDER_FAIL_COOLDOWN_UNTIL.clear()
+
+
+def _schedule_provider_background_sync(pr_id: int, bot=None):
+    """
+    Schedules AT MOST ONE non-blocking background catalog refresh per provider_id,
+    respecting active tasks and rate-limit/failure cooldowns.
+    """
+    now_ts = time.time()
+    if now_ts < _PROVIDER_FAIL_COOLDOWN_UNTIL.get(pr_id, 0.0):
+        return
+    existing = _PROVIDER_BACKGROUND_SYNC_TASKS.get(pr_id)
+    if existing and not existing.done():
+        return
+    try:
+        async def _bg_runner():
+            try:
+                await sync_provider_catalog_now(pr_id, force_refresh=False, bot=bot)
+            except Exception as bg_err:
+                logger.debug(f"Background sync for provider {pr_id} error: {type(bg_err).__name__}: {bg_err}")
+            finally:
+                if _PROVIDER_BACKGROUND_SYNC_TASKS.get(pr_id) is asyncio.current_task():
+                    _PROVIDER_BACKGROUND_SYNC_TASKS.pop(pr_id, None)
+
+        task = asyncio.create_task(_bg_runner())
+        _PROVIDER_BACKGROUND_SYNC_TASKS[pr_id] = task
+    except Exception:
+        pass
+
+
+async def _fetch_provider_catalog_singleflight(
+    pr_id: int,
+    adapter,
+    force_refresh: bool = False,
+    wait_timeout: float = 4.0,
+    internal_timeout: float = 45.0,
+):
+    """
+    Runs at most ONE bulk fetch_catalog() per provider_id concurrently, protected by
+    asyncio.shield() so an interactive caller timing out at wait_timeout (e.g. 4s)
+    NEVER cancels the underlying provider fetch (critical for multi-request catalogs
+    like Roboticvn). When the detached fetch finishes, the adapter's memory cache is
+    warmed for all subsequent callers.
+    """
+    import inspect
+
+    now_ts = time.time()
+    if not force_refresh and now_ts < _PROVIDER_FAIL_COOLDOWN_UNTIL.get(pr_id, 0.0):
+        return None
+
+    task = _PROVIDER_CATALOG_FETCH_TASKS.get(pr_id)
+    if task is None or task.done():
+        sig = inspect.signature(adapter.fetch_catalog)
+        use_force = bool(force_refresh and "force_refresh" in sig.parameters)
+
+        async def _detached_fetch():
+            try:
+                coro = adapter.fetch_catalog(force_refresh=True) if use_force else adapter.fetch_catalog()
+                res = await asyncio.wait_for(coro, timeout=internal_timeout)
+                if res is None:
+                    _PROVIDER_FAIL_COOLDOWN_UNTIL[pr_id] = time.time() + PROVIDER_FAIL_COOLDOWN_SEC
+                else:
+                    _PROVIDER_FAIL_COOLDOWN_UNTIL.pop(pr_id, None)
+                return res
+            except Exception as err:
+                _PROVIDER_FAIL_COOLDOWN_UNTIL[pr_id] = time.time() + PROVIDER_FAIL_COOLDOWN_SEC
+                logger.warning(f"Detached bulk catalog fetch failed for provider {pr_id}: {type(err).__name__}: {err}")
+                return None
+            finally:
+                if _PROVIDER_CATALOG_FETCH_TASKS.get(pr_id) is asyncio.current_task():
+                    _PROVIDER_CATALOG_FETCH_TASKS.pop(pr_id, None)
+
+        task = asyncio.create_task(_detached_fetch())
+        _PROVIDER_CATALOG_FETCH_TASKS[pr_id] = task
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=wait_timeout)
+    except asyncio.TimeoutError:
+        # Caller stops waiting quickly, while `task` continues undisturbed in background
+        logger.debug(
+            f"Bulk catalog fetch for provider {pr_id} still running after {wait_timeout:.1f}s (shielded in background)"
+        )
+        return None
+    except Exception as e:
+        logger.warning(f"Error awaiting bulk catalog for provider {pr_id}: {type(e).__name__}: {e}")
+        return None
 
 def set_cached_provider_stock(product_id, stock_val):
     global _PROVIDER_STOCK_CACHE
@@ -1179,26 +1373,26 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
                             it_pid = it['product_id']
                             cached_s, _ = _PROVIDER_STOCK_CACHE[it_pid]
                             stock_counts[it_pid] = stock_counts.get(it_pid, 0) + cached_s
-                        # If any item in the cache is older than TTL, schedule a non-blocking background refresh
+                        # If any item in the cache is older than TTL, schedule at most ONE non-blocking background refresh
                         if stale:
-                            try:
-                                asyncio.create_task(sync_provider_catalog_now(pr_id, force_refresh=False, bot=bot))
-                            except Exception:
-                                pass
+                            _schedule_provider_background_sync(pr_id, bot=bot)
                         return
 
             adapter = get_provider_adapter(base_url, api_key, field_mapping=field_mapping)
             custom_price_field = (adapter.field_mapping.get("price_field") or "").strip() or None
-            catalog_products = None
-            timeout_sec = 25.0 if force_refresh else 5.0
-            try:
-                sig = inspect.signature(adapter.fetch_catalog)
-                if force_refresh and "force_refresh" in sig.parameters:
-                    catalog_products = await asyncio.wait_for(adapter.fetch_catalog(force_refresh=True), timeout=timeout_sec)
-                else:
-                    catalog_products = await asyncio.wait_for(adapter.fetch_catalog(), timeout=timeout_sec)
-            except Exception as e:
-                logger.warning(f"Error fetching bulk catalog for provider {pr_id}: {e}")
+            wait_sec = 40.0 if (force_refresh or not use_cache) else 4.0
+            catalog_products = await _fetch_provider_catalog_singleflight(
+                pr_id,
+                adapter,
+                force_refresh=force_refresh,
+                wait_timeout=wait_sec,
+                internal_timeout=45.0,
+            )
+            if catalog_products is None and use_cache and not force_refresh:
+                # If detached fetch is still running on cold cache, ensure 1 background sync populates _PROVIDER_STOCK_CACHE
+                in_flight = _PROVIDER_CATALOG_FETCH_TASKS.get(pr_id)
+                if in_flight and not in_flight.done():
+                    _schedule_provider_background_sync(pr_id, bot=bot)
 
             # Match items against catalog_products
             unmatched_items = []
@@ -1989,8 +2183,76 @@ async def get_sales_last_24h():
             return await cursor.fetchall()
 
 # Payments / Deposits Helpers
+def _extract_payment_core_digits(txid: str, min_len: int = 12) -> str:
+    import re
+    if not txid:
+        return ""
+    runs = re.findall(r'\d+', str(txid))
+    long_runs = [r for r in runs if len(r) >= min_len]
+    return max(long_runs, key=len) if long_runs else ""
+
+
+async def find_existing_payment_by_txid(txid: str, payment_method: Optional[str] = None, exclude_transaction_id: Optional[str] = None):
+    """
+    Finds an existing payment matching txid across exact payment_method, suffix match,
+    AND normalized core numeric ID (>= 12 digits, e.g. '470144778981810177' vs
+    'C2C-470144778981810177-2') to prevent double-crediting the same transfer.
+    Prioritizes 'completed' > 'rejected' > 'pending'.
+    """
+    tx_clean = str(txid or "").strip()
+    if not tx_clean:
+        return None
+    core_digits = _extract_payment_core_digits(tx_clean, min_len=12)
+
+    clauses = ["payment_method LIKE ?"]
+    params: list = [f"%_{tx_clean}"]
+    if payment_method:
+        clauses.insert(0, "payment_method = ?")
+        params.insert(0, payment_method)
+    if core_digits:
+        clauses.append("payment_method LIKE ?")
+        params.append(f"blockchain_%{core_digits}%")
+
+    where_sql = "(" + " OR ".join(clauses) + ")"
+    if exclude_transaction_id:
+        where_sql += " AND transaction_id != ?"
+        params.append(str(exclude_transaction_id).strip())
+
+    query = f"""
+        SELECT * FROM payments
+        WHERE {where_sql}
+        ORDER BY CASE status WHEN 'completed' THEN 0 WHEN 'rejected' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END, id DESC
+        LIMIT 1;
+    """
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+        async with db.execute(query, tuple(params)) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def delete_pending_payment(transaction_id: str) -> bool:
+    """
+    Deletes a temporary unverified pending payment row (only if still 'pending')
+    so transient 'not found' checks never permanently blacklist a real TxID.
+    """
+    tx_str = str(transaction_id or "").strip()
+    if not tx_str:
+        return False
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        cur = await db.execute(
+            "DELETE FROM payments WHERE transaction_id = ? AND status = 'pending';",
+            (tx_str,)
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def create_payment(user_id, amount, payment_method, transaction_id, created_at=None):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         if created_at:
             await db.execute(
                 "INSERT INTO payments (user_id, amount, payment_method, transaction_id, created_at) VALUES (?, ?, ?, ?, ?);",
@@ -2004,7 +2266,8 @@ async def create_payment(user_id, amount, payment_method, transaction_id, create
         await db.commit()
 
 async def get_payment(transaction_id):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         tx_str = str(transaction_id).strip()
         async with db.execute("SELECT * FROM payments WHERE transaction_id = ? OR id = ?;", (tx_str, tx_str)) as cursor:
@@ -2012,7 +2275,8 @@ async def get_payment(transaction_id):
             return dict(row) if row else None
 
 async def complete_payment(transaction_id):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         tx_str = str(transaction_id).strip()
         
@@ -2023,6 +2287,39 @@ async def complete_payment(transaction_id):
                 return None  # already processed or doesn't exist
         
         actual_tx_id = payment['transaction_id']
+        pm = str(payment['payment_method'] or '')
+
+        # Atomic duplicate guard for blockchain / Binance Pay payments (prevents double-credit
+        # when both '470144778981810177' and 'C2C-470144778981810177-2' were submitted).
+        if pm.startswith("blockchain_"):
+            pm_parts = pm.split("_", 2)
+            raw_txid = pm_parts[2] if len(pm_parts) >= 3 else ""
+            if raw_txid:
+                core_digits = _extract_payment_core_digits(raw_txid, min_len=12)
+                dup_clauses = ["payment_method = ?", "payment_method LIKE ?"]
+                dup_params = [pm, f"%_{raw_txid}"]
+                if core_digits:
+                    dup_clauses.append("payment_method LIKE ?")
+                    dup_params.append(f"blockchain_%{core_digits}%")
+                dup_params.append(actual_tx_id)
+                dup_sql = (
+                    "SELECT id FROM payments WHERE status = 'completed' AND ("
+                    + " OR ".join(dup_clauses)
+                    + ") AND transaction_id != ? LIMIT 1;"
+                )
+                async with db.execute(dup_sql, tuple(dup_params)) as dup_cur:
+                    if await dup_cur.fetchone():
+                        logger.warning(
+                            "Duplicate blockchain payment blocked in complete_payment: tx=%s pm=%s",
+                            actual_tx_id, pm
+                        )
+                        await db.execute(
+                            "UPDATE payments SET status = 'rejected' WHERE transaction_id = ?;",
+                            (actual_tx_id,)
+                        )
+                        await db.commit()
+                        return None
+
         # Mark payment as completed
         await db.execute("UPDATE payments SET status = 'completed' WHERE transaction_id = ?;", (actual_tx_id,))
         
@@ -2040,7 +2337,8 @@ async def complete_payment(transaction_id):
         }
 
 async def reject_payment(transaction_id):
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         tx_str = str(transaction_id).strip()
         async with db.execute("SELECT * FROM payments WHERE (transaction_id = ? OR id = ?) AND status = 'pending';", (tx_str, tx_str)) as cursor:
@@ -2185,7 +2483,8 @@ async def get_all_users():
             return await cursor.fetchall()
 
 async def get_pending_blockchain_payments():
-    async with aiosqlite.connect(DB_NAME) as db:
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM payments WHERE status = 'pending' AND payment_method LIKE 'blockchain_%';"
@@ -2855,14 +3154,14 @@ async def sync_provider_catalog_now(provider_id: Optional[int] = None, force_ref
             before_rows = await cur.fetchall()
             for r in before_rows:
                 before_map[r['id']] = dict(r)
-                if force_refresh:
-                    invalidate_provider_stock_cache(r['id'])
+                # Do NOT wipe _PROVIDER_STOCK_CACHE before fetching: keep serving stale cache
+                # to concurrent API/bot requests while fresh data is fetched in-place.
 
     if not before_map:
         return {"checked": 0, "changes": [], "stock_counts": {}}
 
     stock_counts = await get_all_stock_counts(
-        use_cache=not force_refresh,
+        use_cache=False,
         force_refresh=force_refresh,
         bot=bot,
         provider_id=provider_id

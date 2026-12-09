@@ -95,8 +95,8 @@ async def get_products_api(request):
     filter_in_stock = (req_in_stock == "1") or (req_in_stock is None and hide_oos)
     try:
         stock_counts = await asyncio.wait_for(
-            get_all_stock_counts(products, use_cache=True, refresh_stale_sync=True),
-            timeout=12.0
+            get_all_stock_counts(products, use_cache=True, refresh_stale_sync=False),
+            timeout=10.0
         )
         # Re-read products after get_all_stock_counts so any live-synced prices are returned immediately!
         products = await get_products()

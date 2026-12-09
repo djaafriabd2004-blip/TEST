@@ -580,16 +580,11 @@ async def process_checkout_binance_txid(message: Message, state: FSMContext, bot
     price_to_pay = round(effective_unit_price * qty, 2)
     prod_name = get_product_name(product, lang)
     
-    # Check if this TxID is already in database to prevent double spending
+    # Check if this TxID (or same Binance Pay core Order ID) is already in database to prevent double spending
     payment_method = f"blockchain_BINANCE_{txid}"
     try:
-        async with aiosqlite.connect(DB_NAME) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                "SELECT * FROM payments WHERE payment_method = ? OR payment_method LIKE ? ORDER BY id DESC LIMIT 1;",
-                (payment_method, f"%_{txid}")
-            ) as cursor:
-                existing_payment = await cursor.fetchone()
+        from database import find_existing_payment_by_txid
+        existing_payment = await find_existing_payment_by_txid(txid, payment_method=payment_method)
         if existing_payment:
             status = existing_payment['status']
             if status == 'completed':
@@ -630,16 +625,14 @@ async def process_checkout_binance_txid(message: Message, state: FSMContext, bot
     }
     await message.answer(verif_msg.get(lang, verif_msg['en']))
 
-    # Verify using Binance API
+    # Verify using Binance API (private Binance Pay IDs rely on 24h max_age + strict DB dedup)
     from binance_client import verify_binance_payment
     from crypto_verifier import is_amount_matching
-    order_time = data.get('order_time') if data else None
-    min_ts = (int(order_time) - 120) if order_time else (int(time.time()) - 3600)
 
     success = False
     result_val = None
     try:
-        success, result_val = await verify_binance_payment(txid, min_timestamp=min_ts)
+        success, result_val = await verify_binance_payment(txid, min_timestamp=None)
     except Exception as verif_err:
         logger.error(f"verify_binance_payment error for txid {txid}: {verif_err}")
         success = False
@@ -647,8 +640,25 @@ async def process_checkout_binance_txid(message: Message, state: FSMContext, bot
 
     # Verify both API success AND that the actual amount paid matches required price
     if success and is_amount_matching(price_to_pay, result_val, "BINANCE"):
+        dup_completed = None
         try:
-            async with aiosqlite.connect(DB_NAME) as db:
+            from database import find_existing_payment_by_txid, reject_payment
+            dup_existing = await find_existing_payment_by_txid(
+                txid, payment_method=payment_method, exclude_transaction_id=merchant_trade_no
+            )
+            if dup_existing and dup_existing.get('status') == 'completed':
+                dup_completed = dup_existing
+                await reject_payment(merchant_trade_no)
+        except Exception as dup_err:
+            logger.error(f"Duplicate check error during Binance checkout: {dup_err}")
+
+        if dup_completed:
+            await message.answer(get_text('crypto_already_processed', lang))
+            return
+
+        try:
+            async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+                await db.execute("PRAGMA busy_timeout = 30000;")
                 await db.execute("UPDATE payments SET status = 'completed' WHERE transaction_id = ?;", (merchant_trade_no,))
                 await db.commit()
         except Exception as upd_err:

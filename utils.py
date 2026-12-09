@@ -9,15 +9,27 @@ logger = logging.getLogger(__name__)
 
 def normalize_provider_url(url: str) -> str:
     """
-    Normalizes a provider base URL by stripping trailing slashes, /docs, /api-docs, /api/swagger, /swagger,
-    /api/reseller, /reseller, /api/v1, /api, or /v1, /products, /catalog
-    to prevent double path issues.
+    Normalizes a provider base URL by lowercasing scheme/host and stripping trailing slashes,
+    /docs, /api-docs, /api/swagger, /swagger, /api/reseller, /reseller, /api/v1, /api, /v1,
+    /products, /catalog to prevent double path issues.
     """
+    from urllib.parse import urlparse, urlunparse
     if not url:
         return ""
     url = url.strip().rstrip('/')
-    if not url.startswith('http://') and not url.startswith('https://'):
+    low = url.lower()
+    if not low.startswith('http://') and not low.startswith('https://'):
         url = 'https://' + url
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        url = urlunparse((
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            ""
+        )).rstrip('/')
         
     suffixes = [
         '/api/v2/telegram-buyer/products', '/api/v2/telegram-buyer',

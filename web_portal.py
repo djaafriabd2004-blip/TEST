@@ -2348,10 +2348,14 @@ async def api_verify_payment(request: web.Request) -> web.Response:
         amount = 0.0
 
     raw_start_time = data.get("start_time")
+    now_ts = int(time.time())
     try:
-        start_time = int(raw_start_time) if raw_start_time else int(time.time())
+        start_time = int(raw_start_time) if raw_start_time else now_ts
     except (ValueError, TypeError):
-        start_time = int(time.time())
+        start_time = now_ts
+    # Never allow client phone clock ahead of server UTC to reject legitimate transfers
+    if start_time > now_ts:
+        start_time = now_ts
 
     if not token or not txid or amount <= 0:
         return web.json_response({"ok": False, "error": "Missing required fields"}, status=400)
@@ -2360,8 +2364,9 @@ async def api_verify_payment(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "Invalid TxID length"}, status=400)
 
     from database import (
-        get_payment_session, create_payment, complete_payment, 
-        reject_payment, get_setting, mark_payment_session_completed, get_user
+        get_payment_session, create_payment, complete_payment,
+        reject_payment, delete_pending_payment, find_existing_payment_by_txid,
+        get_setting, mark_payment_session_completed, get_user
     )
 
     gw_enabled = (await get_setting("global_web_enabled", "1")) == "1"
@@ -2397,14 +2402,10 @@ async def api_verify_payment(request: web.Request) -> web.Response:
     u_lang = session.get("language", "ar")
     payment_method = f"blockchain_{coin}_{txid}"
 
-    # 1. STRICT CHECK: Has this TxID been submitted or used before?
-    async with aiosqlite.connect(DB_NAME) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT * FROM payments WHERE payment_method = ? OR payment_method LIKE ? ORDER BY id DESC LIMIT 1;",
-            (payment_method, f"%_{txid}")
-        ) as cursor:
-            existing = await cursor.fetchone()
+    # 1. STRICT CHECK: Has this TxID (or same Binance Pay core Order ID) been submitted or used before?
+    existing = await find_existing_payment_by_txid(txid, payment_method=payment_method)
+    reusing_pending = False
+    trans_id = None
 
     if existing:
         st = existing["status"]
@@ -2425,28 +2426,34 @@ async def api_verify_payment(request: web.Request) -> web.Response:
             }
             return web.json_response({"ok": False, "error": rej_msg.get(u_lang, rej_msg['en'])}, status=400)
         elif st == "pending":
-            pend_warn = {
-                'ar': "⏳ هذه المعاملة قيد التحقق حالياً في الشبكة، يرجى الانتظار...",
-                'en': "⏳ This transaction is already pending verification, please wait...",
-                'ru': "⏳ Эта транзакция уже проверяется в сети...",
-                'fr': "⏳ Cette transaction est déjà en cours de vérification..."
-            }
-            return web.json_response({"ok": False, "error": pend_warn.get(u_lang, pend_warn['en'])}, status=400)
+            if int(existing.get("user_id") or 0) == int(user_id):
+                # Allow the same user to re-trigger instant verification on their own pending TxID
+                trans_id = existing["transaction_id"]
+                reusing_pending = True
+            else:
+                pend_warn = {
+                    'ar': "⏳ هذه المعاملة قيد التحقق حالياً في الشبكة، يرجى الانتظار...",
+                    'en': "⏳ This transaction is already pending verification, please wait...",
+                    'ru': "⏳ Эта транзакция уже проверяется в сети...",
+                    'fr': "⏳ Cette transaction est déjà en cours de vérification..."
+                }
+                return web.json_response({"ok": False, "error": pend_warn.get(u_lang, pend_warn['en'])}, status=400)
 
-    # 2. Record new pending payment in database
-    trans_id = f"GW_{uuid.uuid4().hex[:8].upper()}"
-    start_time_utc = datetime.datetime.fromtimestamp(start_time, datetime.timezone.utc)
-    created_at_str = start_time_utc.strftime("%Y-%m-%d %H:%M:%S")
-    await create_payment(user_id, amount, payment_method, trans_id, created_at=created_at_str)
+    # 2. Record new pending payment in database (unless re-verifying existing pending row)
+    if not reusing_pending:
+        trans_id = f"GW_{uuid.uuid4().hex[:8].upper()}"
+        start_time_utc = datetime.datetime.fromtimestamp(start_time, datetime.timezone.utc)
+        created_at_str = start_time_utc.strftime("%Y-%m-%d %H:%M:%S")
+        await create_payment(user_id, amount, payment_method, trans_id, created_at=created_at_str)
 
-    # 3. Verify on-chain with strict timestamp check for ALL methods
+    # 3. Verify transfer: Binance Pay uses 24h max_age + strict DB dedup (so paying before entering
+    # amount succeeds); public on-chain transfers allow 10-minute grace window for clock skew / fast sends.
     from crypto_verifier import (
         verify_crypto_transaction, is_amount_matching, 
         is_tx_too_old_error, is_invalid_currency_error, get_max_tx_age_seconds
     )
     
-    # Tolerance of 60 seconds for clock skew between user and server
-    ts_to_pass = max(0, start_time - 60) if start_time > 0 else int(time.time()) - 3600
+    ts_to_pass = max(0, start_time - 600) if start_time > 0 else now_ts - 3600
 
     if coin in ["USDT_TRC20", "TRC20"]:
         recipient_address = await get_setting("crypto_addr_usdt_trc20", "") or await get_setting("crypto_addr_usdt", "")
@@ -2456,7 +2463,7 @@ async def api_verify_payment(request: web.Request) -> web.Response:
         success, result_val = await verify_crypto_transaction("USDT", txid, recipient_address, min_timestamp=ts_to_pass)
     elif coin == "BINANCE":
         recipient_address = await get_setting("crypto_addr_binance", "")
-        success, result_val = await verify_crypto_transaction("BINANCE", txid, recipient_address, min_timestamp=ts_to_pass)
+        success, result_val = await verify_crypto_transaction("BINANCE", txid, recipient_address, min_timestamp=None)
     else:
         recipient_address = await get_setting(f"crypto_addr_{coin.lower()}", "")
         success, result_val = await verify_crypto_transaction(coin, txid, recipient_address, min_timestamp=ts_to_pass)
@@ -2474,52 +2481,96 @@ async def api_verify_payment(request: web.Request) -> web.Response:
             }
             return web.json_response({"ok": False, "error": mismatch_msg.get(u_lang, mismatch_msg['en'])}, status=400)
 
+        # Store the exact verified amount before crediting balance
+        try:
+            async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+                await db.execute("PRAGMA busy_timeout = 30000;")
+                await db.execute(
+                    "UPDATE payments SET amount = ? WHERE transaction_id = ? AND status = 'pending';",
+                    (float(result_val), trans_id)
+                )
+                await db.commit()
+        except Exception as upd_err:
+            logger.warning(f"Failed to update verified web payment amount for {trans_id}: {upd_err}")
+
         comp_res = await complete_payment(trans_id)
+        if not comp_res:
+            already_msg = {
+                'ar': "❌ معرّف المعاملة هذا (TxID) تم استخدامه وإضافته للرصيد مسبقاً ولا يمكن إعادة استخدامه.",
+                'en': "❌ This Transaction ID (TxID) has already been used and processed.",
+                'ru': "❌ Этот идентификатор транзакции (TxID) уже был использован ранее.",
+                'fr': "❌ Cet identifiant de transaction (TxID) a déjà été utilisé."
+            }
+            return web.json_response({"ok": False, "error": already_msg.get(u_lang, already_msg['en'])}, status=400)
+
+        credited_amt = float(comp_res.get("amount") or result_val or amount)
         await mark_payment_session_completed(token)
 
-        if comp_res:
-            bot_inst = bot
-            created_bot = False
-            try:
-                if not bot_inst:
-                    from aiogram import Bot
-                    import config
-                    bot_inst = Bot(token=config.BOT_TOKEN)
-                    created_bot = True
+        bot_inst = bot
+        created_bot = False
+        try:
+            if not bot_inst:
+                from aiogram import Bot
+                try:
+                    import bot_config as cfg_mod
+                except ImportError:
+                    import config as cfg_mod
+                bot_inst = Bot(token=cfg_mod.BOT_TOKEN)
+                created_bot = True
 
-                raw_user = await get_user(user_id)
-                db_user = dict(raw_user) if raw_user else {}
-                new_bal = float(db_user.get("balance") or amount) if db_user else amount
-                
-                notif_msgs = {
-                    'ar': f"✅ *تم شحن رصيدك بنجاح!*\n\n💰 *المبلغ المضاف:* `${amount:.2f} USD`\n💎 *رصيدك الجديد:* `${new_bal:.2f} USD`\n\n⚡ تمت إضافة الرصيد إلى حسابك في البوت تلقائياً.",
-                    'en': f"✅ *Deposit Confirmed!*\n\n💰 *Amount Credited:* `${amount:.2f} USD`\n💎 *New Balance:* `${new_bal:.2f} USD`\n\n⚡ Your balance has been updated in the bot.",
-                    'ru': f"✅ *Баланс успешно пополнен!*\n\n💰 *Зачислено:* `${amount:.2f} USD`\n💎 *Новый баланс:* `${new_bal:.2f} USD`\n\n⚡ Средства успешно зачислены на ваш баланс.",
-                    'fr': f"✅ *Dépôt Réussi !*\n\n💰 *Montant crédité :* `${amount:.2f} USD`\n💎 *Nouveau solde :* `${new_bal:.2f} USD`\n\n⚡ Votre solde a été mis à jour avec succès."
-                }
-                txt_to_send = notif_msgs.get(u_lang, notif_msgs['en'])
-                from utils import send_private_with_effect, EFFECT_FIRE
-                await send_private_with_effect(bot_inst.send_message, chat_id=user_id, text=txt_to_send, effect_id=EFFECT_FIRE, parse_mode="Markdown")
-            except Exception as notify_err:
-                logger.warning(f"Could not send Telegram notification for user {user_id}: {notify_err}")
-            finally:
-                if created_bot and bot_inst:
+            raw_user = await get_user(user_id)
+            db_user = dict(raw_user) if raw_user else {}
+            new_bal = float(db_user.get("balance") or credited_amt) if db_user else credited_amt
+            
+            notif_msgs = {
+                'ar': f"✅ *تم شحن رصيدك بنجاح!*\n\n💰 *المبلغ المضاف:* `${credited_amt:.2f} USD`\n💎 *رصيدك الجديد:* `${new_bal:.2f} USD`\n\n⚡ تمت إضافة الرصيد إلى حسابك في البوت تلقائياً.",
+                'en': f"✅ *Deposit Confirmed!*\n\n💰 *Amount Credited:* `${credited_amt:.2f} USD`\n💎 *New Balance:* `${new_bal:.2f} USD`\n\n⚡ Your balance has been updated in the bot.",
+                'ru': f"✅ *Баланс успешно пополнен!*\n\n💰 *Зачислено:* `${credited_amt:.2f} USD`\n💎 *Новый баланс:* `${new_bal:.2f} USD`\n\n⚡ Средства успешно зачислены на ваш баланс.",
+                'fr': f"✅ *Dépôt Réussi !*\n\n💰 *Montant crédité :* `${credited_amt:.2f} USD`\n💎 *Nouveau solde :* `${new_bal:.2f} USD`\n\n⚡ Votre solde a été mis à jour avec succès."
+            }
+            txt_to_send = notif_msgs.get(u_lang, notif_msgs['en'])
+            from utils import send_private_with_effect, EFFECT_FIRE
+            await send_private_with_effect(bot_inst.send_message, chat_id=user_id, text=txt_to_send, effect_id=EFFECT_FIRE, parse_mode="Markdown")
+
+            try:
+                try:
+                    import bot_config as cfg_mod
+                except ImportError:
+                    import config as cfg_mod
+                admin_notif = (
+                    f"✅ *Instant Web Portal Deposit Confirmed!*\n\n"
+                    f"👤 *User ID:* `{user_id}`\n"
+                    f"🪙 *Method:* `{coin}`\n"
+                    f"💵 *Amount Credited:* `${credited_amt:.2f} USD`\n"
+                    f"🔗 *TxID:* `{txid}`"
+                )
+                for admin_id in getattr(cfg_mod, "ADMIN_IDS", []):
                     try:
-                        await bot_inst.session.close()
+                        await bot_inst.send_message(chat_id=admin_id, text=admin_notif, parse_mode="Markdown")
                     except Exception:
                         pass
+            except Exception:
+                pass
+        except Exception as notify_err:
+            logger.warning(f"Could not send Telegram notification for user {user_id}: {notify_err}")
+        finally:
+            if created_bot and bot_inst:
+                try:
+                    await bot_inst.session.close()
+                except Exception:
+                    pass
 
-        return web.json_response({"ok": True, "status": "completed", "amount": amount})
+        return web.json_response({"ok": True, "status": "completed", "amount": credited_amt})
     else:
         # Check specific rejection reasons and tell the user clearly
         if is_tx_too_old_error(result_val):
             await reject_payment(trans_id)
             max_hours = max(1, (await get_max_tx_age_seconds()) // 3600)
             old_msg = {
-                'ar': f"❌ المعاملة قديمة أو تم تنفيذها قبل تحديد المبلغ في الموقع (صلاحية المعاملة {max_hours} ساعة). يرجى إتمام تحويل جديد وإدخال رقم المعاملة الجديد.",
-                'en': f"❌ Transaction is too old or was executed before confirming the deposit amount (validity {max_hours}h). Please send a new transfer and submit the new TxID.",
-                'ru': f"❌ Транзакция устарела или была совершена до подтверждения суммы. Пожалуйста, совершите новый перевод.",
-                'fr': f"❌ La transaction est trop ancienne ou a été effectuée avant la confirmation du montant. Veuillez effectuer un nouveau transfert."
+                'ar': f"❌ المعاملة قديمة أو تم تنفيذها قبل المدة المسموحة (صلاحية المعاملة {max_hours} ساعة). يرجى إتمام تحويل جديد وإدخال رقم المعاملة الجديد.",
+                'en': f"❌ Transaction is too old or outside the allowed time window (validity {max_hours}h). Please send a new transfer and submit the new TxID.",
+                'ru': f"❌ Транзакция устарела. Пожалуйста, совершите новый перевод.",
+                'fr': f"❌ La transaction est trop ancienne. Veuillez effectuer un nouveau transfert."
             }
             return web.json_response({"ok": False, "error": old_msg.get(u_lang, old_msg['en'])}, status=400)
 
@@ -2533,13 +2584,27 @@ async def api_verify_payment(request: web.Request) -> web.Response:
             }
             return web.json_response({"ok": False, "error": curr_msg.get(u_lang, curr_msg['en'])}, status=400)
 
-        elif "not found" in str(result_val).lower():
+        elif "not an incoming deposit" in str(result_val).lower():
             await reject_payment(trans_id)
+            out_msg = {
+                'ar': "❌ هذه المعاملة ليست إيداعاً وارداً إلى حساب المتجر.",
+                'en': "❌ This transaction is not an incoming deposit.",
+                'ru': "❌ Эта транзакция не является входящим депозитом.",
+                'fr': "❌ Cette transaction n'est pas un dépôt entrant."
+            }
+            return web.json_response({"ok": False, "error": out_msg.get(u_lang, out_msg['en'])}, status=400)
+
+        elif "not found" in str(result_val).lower():
+            # CRITICAL: Do NOT permanently reject_payment() on transient "not found" —
+            # Binance Pay & blockchains often take 5–30s to index a fresh transfer!
+            # Remove the temporary row so the user can retry cleanly once indexed.
+            if not reusing_pending:
+                await delete_pending_payment(trans_id)
             nf_msg = {
-                'ar': "❌ لم يتم العثور على المعاملة. يرجى التأكد من صحة رقم المعاملة (TxID) وإتمام التحويل بنجاح.",
-                'en': "❌ Transaction not found. Please verify the TxID and ensure payment was sent.",
-                'ru': "❌ Транзакция не найдена. Пожалуйста, проверьте TxID.",
-                'fr': "❌ Transaction introuvable. Veuillez vérifier le TxID."
+                'ar': "❌ لم يتم العثور على المعاملة بعد. تأكد من صحة رقم المعاملة، وإذا أتممت التحويل للتو انتظر 10–30 ثانية ثم اضغط تأكيد مرة أخرى.",
+                'en': "❌ Transaction not found yet. Please verify the TxID — if you just sent it, wait 10–30 seconds and click Confirm again.",
+                'ru': "❌ Транзакция пока не найдена. Проверьте TxID или подождите 10–30 секунд и попробуйте снова.",
+                'fr': "❌ Transaction introuvable pour le moment. Vérifiez le TxID ou attendez 10–30 secondes et réessayez."
             }
             return web.json_response({"ok": False, "error": nf_msg.get(u_lang, nf_msg['en'])}, status=400)
 

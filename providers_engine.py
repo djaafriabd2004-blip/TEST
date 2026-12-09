@@ -165,6 +165,21 @@ class BaseProviderAdapter:
             f"{self.base_url}/v1/catalog/{prov_pid}"
         ]
 
+        async def _is_authoritative_product_not_found(resp: aiohttp.ClientResponse) -> bool:
+            if resp.status != 404:
+                return False
+            try:
+                body = await resp.json(content_type=None)
+                if isinstance(body, dict):
+                    err_txt = str(body.get("error") or body.get("message") or body.get("detail") or body.get("error_code") or "").lower()
+                    if "product" in err_txt and "not found" in err_txt:
+                        return True
+                    if err_txt in ("product_not_found", "not_found", "item not found"):
+                        return True
+            except Exception:
+                pass
+            return False
+
         async def _req(s):
             fallback_stock = None
             for url in endpoints:
@@ -189,6 +204,8 @@ class BaseProviderAdapter:
                                         return num_s
                                     if fallback_stock is None:
                                         fallback_stock = extract_stock_from_dict(p, allow_boolean=True, custom_field=custom_stock_field)
+                        elif await _is_authoritative_product_not_found(resp):
+                            return 0
                 except Exception:
                     pass
             if fallback_stock is not None:
@@ -238,7 +255,8 @@ class BaseProviderAdapter:
             f"{self.base_url}/quote"
         ]
 
-        async def _try_quote(s: aiohttp.ClientSession, q_url: str) -> Optional[float]:
+        async def _try_quote(s: aiohttp.ClientSession, q_url: str) -> Tuple[Optional[float], bool]:
+            """Returns (unit_price_or_None, product_not_found_authoritative)."""
             q_payload: Dict[str, Any] = {
                 "product_id": item_id,
                 "quantity": int(quantity),
@@ -254,18 +272,27 @@ class BaseProviderAdapter:
                             inner = q_data.get('data') if isinstance(q_data.get('data'), dict) else q_data
                             u_price = extract_price_from_dict(inner, custom_field=custom_price_field)
                             if u_price is not None and float(u_price) > 0:
-                                return float(u_price)
+                                return float(u_price), False
                             tot_p = inner.get('total_price') or inner.get('total')
                             if tot_p is not None and int(quantity) > 0:
                                 try:
                                     t_val = float(tot_p)
                                     if t_val > 0:
-                                        return round(t_val / int(quantity), 4)
+                                        return round(t_val / int(quantity), 4), False
                                 except Exception:
                                     pass
+                    elif q_resp.status == 404:
+                        try:
+                            err_body = await q_resp.json(content_type=None)
+                            if isinstance(err_body, dict):
+                                err_txt = str(err_body.get("error") or err_body.get("message") or err_body.get("error_code") or "").lower()
+                                if ("product" in err_txt and "not found" in err_txt) or err_txt in ("product_not_found", "item not found"):
+                                    return None, True
+                        except Exception:
+                            pass
             except Exception:
                 pass
-            return None
+            return None, False
 
         async def _req(s):
             now_ts = time.time()
@@ -273,18 +300,24 @@ class BaseProviderAdapter:
 
             # 1. If we know this provider supports a quote endpoint, try it FIRST (gives live API/reseller price)
             if cached_q and cached_q[0] and (now_ts - cached_q[1]) < _QUOTE_CACHE_TTL:
-                q_price = await _try_quote(s, cached_q[0])
+                q_price, q_not_found = await _try_quote(s, cached_q[0])
                 if q_price is not None and q_price > 0:
                     return q_price
+                if q_not_found:
+                    return None
 
             # 2. Probe quote endpoints automatically if not yet cached as unsupported
             if not cached_q or (now_ts - cached_q[1]) >= _QUOTE_CACHE_TTL:
                 found_q_ep = None
                 for q_ep in quote_endpoints:
-                    q_price = await _try_quote(s, q_ep)
+                    q_price, q_not_found = await _try_quote(s, q_ep)
                     if q_price is not None and q_price > 0:
                         _PROVIDER_QUOTE_ENDPOINT_CACHE[self.base_url] = (q_ep, now_ts)
                         return q_price
+                    if q_not_found:
+                        # Endpoint itself IS valid (recognizes product_id), product just doesn't exist
+                        _PROVIDER_QUOTE_ENDPOINT_CACHE[self.base_url] = (q_ep, now_ts)
+                        return None
                 _PROVIDER_QUOTE_ENDPOINT_CACHE[self.base_url] = (found_q_ep, now_ts)
 
             # 3. Try single-product detail endpoints
@@ -298,6 +331,15 @@ class BaseProviderAdapter:
                                 price_val = extract_price_from_dict(single_p, custom_field=custom_price_field)
                                 if price_val is not None and float(price_val) > 0:
                                     return float(price_val)
+                        elif resp.status == 404:
+                            try:
+                                err_body = await resp.json(content_type=None)
+                                if isinstance(err_body, dict):
+                                    err_txt = str(err_body.get("error") or err_body.get("message") or err_body.get("error_code") or "").lower()
+                                    if ("product" in err_txt and "not found" in err_txt) or err_txt in ("product_not_found", "item not found"):
+                                        return None
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
@@ -1725,6 +1767,7 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
 # -------------------------------------------------------------------------
 _ROBOTICVN_CATALOG_CACHE: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
 _ROBOTICVN_CATALOG_LOCKS: Dict[str, asyncio.Lock] = {}
+_ROBOTICVN_RATE_UNTIL: Dict[str, float] = {}
 _ROBOTICVN_QUOTE_CACHE: Dict[Tuple[str, str, Optional[str], int], Tuple[float, float]] = {}
 _ROBOTICVN_CACHE_TTL = 180.0  # 3 minutes catalog TTL with per-key Lock and polite concurrency
 _ROBOTICVN_QUOTE_TTL = 15.0   # 15 seconds live quote TTL per product/variant
@@ -1820,14 +1863,32 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
             headers.update(extra_headers)
         return headers
 
-    async def fetch_catalog(self, session: Optional[aiohttp.ClientSession] = None, force_refresh: bool = False) -> List[Dict[str, Any]]:
+    def _handle_rate_limit(self, cache_key: str, resp: Optional[aiohttp.ClientResponse] = None) -> float:
+        retry_after = 30.0
+        if resp is not None:
+            ra_hdr = resp.headers.get("Retry-After")
+            if ra_hdr:
+                try:
+                    retry_after = max(10.0, min(120.0, float(ra_hdr)))
+                except (ValueError, TypeError):
+                    retry_after = 30.0
+        _ROBOTICVN_RATE_UNTIL[cache_key] = time.time() + retry_after
+        return retry_after
+
+    async def fetch_catalog(self, session: Optional[aiohttp.ClientSession] = None, force_refresh: bool = False) -> Optional[List[Dict[str, Any]]]:
         """
         Fetches master products from /api/v2/products and variants for each product.
         Uses in-memory caching (3 min), per-provider asyncio.Lock (prevents duplicate concurrent bursts),
-        and polite rate-limiting (max 2 concurrent requests, 0.25s pause) to prevent rate limits.
+        429 cooldown protection, and polite rate-limiting to prevent rate limits.
         """
         cache_key = f"{self.base_url}:{self.api_key}"
         now_ts = time.time()
+
+        # 0. Respect active 429 cooldown immediately without blocking or firing HTTP calls
+        if now_ts < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+            if cache_key in _ROBOTICVN_CATALOG_CACHE and _ROBOTICVN_CATALOG_CACHE[cache_key][0]:
+                return _ROBOTICVN_CATALOG_CACHE[cache_key][0]
+            return None
 
         # 1. Fast check before acquiring lock
         if not force_refresh and cache_key in _ROBOTICVN_CATALOG_CACHE:
@@ -1839,17 +1900,28 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
         lock = _ROBOTICVN_CATALOG_LOCKS.setdefault(cache_key, asyncio.Lock())
         async with lock:
             now_ts = time.time()
+            if now_ts < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                if cache_key in _ROBOTICVN_CATALOG_CACHE and _ROBOTICVN_CATALOG_CACHE[cache_key][0]:
+                    return _ROBOTICVN_CATALOG_CACHE[cache_key][0]
+                return None
+
             if not force_refresh and cache_key in _ROBOTICVN_CATALOG_CACHE:
                 cached_list, cached_time = _ROBOTICVN_CATALOG_CACHE[cache_key]
                 if (now_ts - cached_time) < _ROBOTICVN_CACHE_TTL and cached_list:
                     logger.info(f"Serving Roboticvn catalog from memory cache ({len(cached_list)} products)")
                     return cached_list
 
+            rate_limited = False
+
             async def _fetch_master_products(s: aiohttp.ClientSession) -> List[Dict[str, Any]]:
+                nonlocal rate_limited
                 all_masters = []
                 limit = 100
                 offset = 0
                 while True:
+                    if time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                        rate_limited = True
+                        break
                     url = f"{self.api_v2_url}/products?limit={limit}&offset={offset}&locale=en-US"
                     try:
                         async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=20, connect=8)) as resp:
@@ -1867,13 +1939,9 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                                     break
                                 offset += limit
                             elif resp.status == 429:
-                                logger.warning(f"Roboticvn rate limit (429) on products list. Sleeping 2.5s...")
-                                await asyncio.sleep(2.5)
-                                async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=20, connect=8)) as retry_resp:
-                                    if retry_resp.status == 200:
-                                        data = await retry_resp.json(content_type=None)
-                                        items = data.get("data", []) if isinstance(data, dict) else []
-                                        all_masters.extend(items)
+                                wait_s = self._handle_rate_limit(cache_key, resp)
+                                rate_limited = True
+                                logger.warning(f"Roboticvn rate limit (429) on products list. Cooling down for {wait_s:.0f}s and serving cache.")
                                 break
                             else:
                                 logger.warning(f"Roboticvn products list returned status {resp.status}")
@@ -1884,21 +1952,26 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                 return all_masters
 
             async def _fetch_single_product_variants(s: aiohttp.ClientSession, sem: asyncio.Semaphore, master_p: Dict[str, Any]) -> List[Dict[str, Any]]:
+                nonlocal rate_limited
                 m_id = str(master_p.get("id") or "").strip()
-                if not m_id:
+                if not m_id or rate_limited or time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
                     return []
                 m_title = (master_p.get("title") or master_p.get("name") or "Product").strip()
                 
                 async with sem:
-                    await asyncio.sleep(0.25)  # Polite pause between requests to prevent rate limit
+                    if rate_limited or time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                        return []
+                    await asyncio.sleep(0.35)  # Polite pause between requests to prevent rate limit
+                    if rate_limited or time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                        return []
                     url = f"{self.api_v2_url}/products/{m_id}?locale=en-US"
                     try:
                         async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=15, connect=6)) as resp:
                             if resp.status == 429:
-                                logger.warning(f"Roboticvn rate limit (429) on product {m_id}. Pausing 2.5s...")
-                                await asyncio.sleep(2.5)
-                                async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=15, connect=6)) as retry_resp:
-                                    resp = retry_resp
+                                wait_s = self._handle_rate_limit(cache_key, resp)
+                                rate_limited = True
+                                logger.warning(f"Roboticvn rate limit (429) on product {m_id}. Cooling down {wait_s:.0f}s (aborting remaining variant fetches).")
+                                return []
 
                             if resp.status == 200:
                                 p_json = await resp.json(content_type=None)
@@ -1984,13 +2057,13 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                         logger.warning(f"Error fetching Roboticvn detail for {m_id}: {e}")
                     return []
 
-            async def _run(s: aiohttp.ClientSession) -> List[Dict[str, Any]]:
+            async def _run(s: aiohttp.ClientSession) -> Optional[List[Dict[str, Any]]]:
                 masters = await _fetch_master_products(s)
                 if not masters:
                     if cache_key in _ROBOTICVN_CATALOG_CACHE and _ROBOTICVN_CATALOG_CACHE[cache_key][0]:
-                        logger.warning("Serving Roboticvn catalog from previous cache due to empty response")
+                        logger.warning("Serving Roboticvn catalog from previous cache due to empty/rate-limited response")
                         return _ROBOTICVN_CATALOG_CACHE[cache_key][0]
-                    return []
+                    return None if rate_limited else []
                 
                 # Use Semaphore(2) to prevent triggering Roboticvn rate limit
                 sem = asyncio.Semaphore(2)
@@ -2002,13 +2075,24 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                     if isinstance(r, list):
                         final_catalog.extend(r)
                 
+                # If rate-limited mid-way, merge fresh items with previous cache so unfetched products keep their stock
+                prev_cached = _ROBOTICVN_CATALOG_CACHE[cache_key][0] if (cache_key in _ROBOTICVN_CATALOG_CACHE and _ROBOTICVN_CATALOG_CACHE[cache_key][0]) else []
+                if rate_limited and prev_cached:
+                    fresh_by_id = {str(p.get("id")): p for p in final_catalog}
+                    merged = list(final_catalog)
+                    for old_p in prev_cached:
+                        if str(old_p.get("id")) not in fresh_by_id:
+                            merged.append(old_p)
+                    final_catalog = merged
+
                 # Save to memory cache
                 if final_catalog:
                     _ROBOTICVN_CATALOG_CACHE[cache_key] = (final_catalog, time.time())
-                elif cache_key in _ROBOTICVN_CATALOG_CACHE and _ROBOTICVN_CATALOG_CACHE[cache_key][0]:
-                    return _ROBOTICVN_CATALOG_CACHE[cache_key][0]
+                    return final_catalog
+                elif prev_cached:
+                    return prev_cached
 
-                return final_catalog
+                return None if rate_limited else []
 
             if session:
                 return await _run(session)
@@ -2019,18 +2103,22 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
     async def fetch_stock(self, provider_product_id: Any, session: Optional[aiohttp.ClientSession] = None) -> Optional[int]:
         """
         Fetches live stock using unexpired catalog cache (<= 60s), or live Quote / Product detail endpoint.
+        Respects active 429 cooldown by serving cached stock without firing extra HTTP requests.
         """
         pid, var_id = self._parse_pid_and_variant(provider_product_id)
         cache_key = f"{self.base_url}:{self.api_key}"
         now_ts = time.time()
         
-        # 1. Check in-memory catalog cache ONLY if fresh (<= 60s)
+        # 1. Check in-memory catalog cache (immediately if fresh <= 60s OR during 429 cooldown)
+        in_cooldown = now_ts < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0)
         if cache_key in _ROBOTICVN_CATALOG_CACHE:
             cached_list, cached_time = _ROBOTICVN_CATALOG_CACHE[cache_key]
-            if (now_ts - cached_time) < min(_ROBOTICVN_CACHE_TTL, 60.0):
+            if in_cooldown or (now_ts - cached_time) < min(_ROBOTICVN_CACHE_TTL, 60.0):
                 for p in cached_list:
                     if matches_product_id(p, provider_product_id) or (var_id and p.get("variant_id") == var_id):
                         return int(p.get("stock", 0))
+        if in_cooldown:
+            return None
 
         async def _req(s: aiohttp.ClientSession):
             if pid and var_id:
@@ -2103,6 +2191,15 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
             q_price, q_ts = _ROBOTICVN_QUOTE_CACHE[quote_key]
             if (now_ts - q_ts) < _ROBOTICVN_QUOTE_TTL and q_price > 0:
                 return q_price
+
+        # 1b. If in 429 cooldown, serve cached price without hammering Roboticvn
+        if now_ts < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+            if cache_key in _ROBOTICVN_CATALOG_CACHE:
+                for p in (_ROBOTICVN_CATALOG_CACHE[cache_key][0] or []):
+                    if matches_product_id(p, provider_product_id) or (var_id and p.get("variant_id") == var_id):
+                        p_val = float(p.get("price", 0.0))
+                        return p_val if p_val > 0 else None
+            return None
 
         async def _req(s: aiohttp.ClientSession):
             if pid and var_id:
@@ -3938,9 +4035,33 @@ class WarzoneShopProviderAdapter(BaseProviderAdapter):
 # -------------------------------------------------------------------------
 def get_provider_adapter(base_url: str, api_key: str, field_mapping: Optional[Any] = None) -> BaseProviderAdapter:
     """
-    Factory function: Returns the specialized provider adapter based on base_url.
+    Factory function: Returns the specialized provider adapter based on base_url
+    or saved field_mapping['adapter_type'] hint.
     """
     clean_url = str(base_url).lower().strip()
+    adapter_hint = ""
+    if isinstance(field_mapping, dict):
+        adapter_hint = str(field_mapping.get("adapter_type") or "").lower().strip()
+    elif isinstance(field_mapping, str) and field_mapping.strip():
+        try:
+            fm_parsed = json.loads(field_mapping)
+            if isinstance(fm_parsed, dict):
+                adapter_hint = str(fm_parsed.get("adapter_type") or "").lower().strip()
+        except Exception:
+            pass
+
+    if adapter_hint == "aitoolify":
+        return AitoolifyProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif adapter_hint == "canboso":
+        return CanbosoProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif adapter_hint == "digitalcore":
+        return DigitalCoreProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif adapter_hint == "ventebot":
+        return VenteBotProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif adapter_hint == "warzoneshop":
+        return WarzoneShopProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif adapter_hint == "roboticvn":
+        return RoboticvnProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     
     if "pandoradigital" in clean_url:
         return PandoraProviderAdapter(base_url, api_key, field_mapping=field_mapping)

@@ -564,7 +564,10 @@ async def start_auto_verification_loop(bot):
                     
                     recipient_address = await get_setting(f"crypto_addr_{coin.lower()}", "")
                     
-                    min_timestamp = (int(created_dt.timestamp()) if age_seconds > 0 else None)
+                    if coin == "BINANCE":
+                        min_timestamp = None
+                    else:
+                        min_timestamp = (max(0, int(created_dt.timestamp()) - 600) if age_seconds > 0 else None)
                     success, result_val = await verify_crypto_transaction(coin, txid, recipient_address, min_timestamp=min_timestamp)
                     if success:
                         requested_amount = payment["amount"]
@@ -587,7 +590,8 @@ async def start_auto_verification_loop(bot):
                                     pass
                             continue
 
-                        async with aiosqlite.connect(DB_NAME) as db:
+                        async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+                            await db.execute("PRAGMA busy_timeout = 30000;")
                             await db.execute(
                                 "UPDATE payments SET amount = ? WHERE transaction_id = ?;", 
                                 (result_val, transaction_id)

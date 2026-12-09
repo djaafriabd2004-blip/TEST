@@ -344,20 +344,9 @@ async def process_crypto_txid(message: Message, state: FSMContext, bot: Bot, lan
     
     payment_method = f"blockchain_{coin}_{txid}"
     
-    # Check if this TxID is already in database (under any coin prefix)
-    import aiosqlite
-    try:
-        from bot_config import DB_NAME
-    except ImportError:
-        from config import DB_NAME
-
-    async with aiosqlite.connect(DB_NAME) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT * FROM payments WHERE payment_method = ? OR payment_method LIKE ? ORDER BY id DESC LIMIT 1;",
-            (payment_method, f"%_{txid}")
-        ) as cursor:
-            existing_payment = await cursor.fetchone()
+    # Check if this TxID (or same Binance Pay core Order ID) is already in database
+    from database import find_existing_payment_by_txid
+    existing_payment = await find_existing_payment_by_txid(txid, payment_method=payment_method)
     if existing_payment:
         status = existing_payment['status']
         if status == 'completed':
@@ -384,6 +373,8 @@ async def process_crypto_txid(message: Message, state: FSMContext, bot: Bot, lan
     
     # Save pending payment to DB
     import datetime
+    now_ts = int(time.time())
+    start_time = min(int(start_time), now_ts)
     start_time_utc = datetime.datetime.fromtimestamp(start_time, datetime.timezone.utc)
     created_at_str = start_time_utc.strftime("%Y-%m-%d %H:%M:%S")
     await create_payment(user_id, amount, payment_method, transaction_id, created_at=created_at_str)
@@ -403,7 +394,7 @@ async def process_crypto_txid(message: Message, state: FSMContext, bot: Bot, lan
         
     # Attempt instant verification
     recipient_address = await get_setting(f"crypto_addr_{coin.lower()}", "")
-    ts_to_pass = start_time
+    ts_to_pass = None if coin == "BINANCE" else max(0, start_time - 600)
     success, result_val = await verify_crypto_transaction(coin, txid, recipient_address, min_timestamp=ts_to_pass)
     
     if success:
@@ -442,7 +433,8 @@ async def process_crypto_txid(message: Message, state: FSMContext, bot: Bot, lan
             from bot_config import DB_NAME
         except ImportError:
             from config import DB_NAME
-        async with aiosqlite.connect(DB_NAME) as db:
+        async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+            await db.execute("PRAGMA busy_timeout = 30000;")
             await db.execute(
                 "UPDATE payments SET amount = ? WHERE transaction_id = ?;", 
                 (result_val, transaction_id)
@@ -517,6 +509,16 @@ async def process_crypto_txid(message: Message, state: FSMContext, bot: Bot, lan
                 "ru": "❌ *Неподдерживаемая валюта!*\n\nТранзакция отклонена, так как платеж был отправлен не в USDT. Принимаются только переводы в USDT."
             }
             await message.answer(err_msg.get(lang, err_msg['en']), parse_mode="Markdown")
+            return
+
+        if "not an incoming deposit" in str(result_val).lower():
+            await reject_payment(transaction_id)
+            out_err = {
+                "ar": "❌ *عملية غير مقبولة!*\n\nهذه المعاملة ليست إيداعاً وارداً إلى حساب المتجر.",
+                "en": "❌ *Invalid Transaction!*\n\nThis transaction is not an incoming deposit to the store account.",
+                "ru": "❌ *Недопустимая транзакция!*\n\nЭта транзакция не является входящим депозитом."
+            }
+            await message.answer(out_err.get(lang, out_err['en']), parse_mode="Markdown")
             return
 
         if is_tx_too_old_error(result_val):

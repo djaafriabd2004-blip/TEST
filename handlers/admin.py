@@ -3838,19 +3838,30 @@ from handlers.states import ProvidersStates
 
 async def fetch_provider_store_name(base_url, api_key):
     import aiohttp
+    from urllib.parse import urlparse
     from utils import normalize_provider_url
+
+    raw_lower = str(base_url or "").strip().lower()
     base_url = normalize_provider_url(base_url)
-    is_supabase = "supabase.co" in base_url
-    is_canboso = "canboso" in base_url.lower()
-    is_digitalcore = "digitalcore" in base_url.lower()
-    is_warzoneshop = "warzoneshop" in base_url.lower()
-    is_aitoolify = "aitoolifystudio" in base_url.lower() or "/api/reseller/v1" in base_url.lower()
+    is_supabase = "supabase.co" in base_url.lower()
+    is_canboso = "canboso" in raw_lower or "/api/v2/telegram-buyer" in raw_lower
+    is_digitalcore = "digitalcore" in raw_lower or "/api/user" in raw_lower
+    is_warzoneshop = "warzoneshop" in raw_lower
+    is_aitoolify = "aitoolifystudio" in raw_lower or "/api/reseller/v1" in raw_lower
+
+    def _fallback_domain() -> str:
+        try:
+            parsed = urlparse(base_url)
+            domain = parsed.netloc or parsed.path
+            return domain.replace("www.", "") or base_url
+        except Exception:
+            return base_url
     
     if is_canboso:
         try:
             async with aiohttp.ClientSession() as session:
                 bal_url = f"{base_url}/api/v2/telegram-buyer/balance?key={api_key}"
-                async with session.get(bal_url, headers={"x-buyer-key": api_key}, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                async with session.get(bal_url, headers={"x-buyer-key": api_key}, timeout=aiohttp.ClientTimeout(total=6, connect=3)) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
                         if isinstance(data, dict):
@@ -3874,7 +3885,7 @@ async def fetch_provider_store_name(base_url, api_key):
                     "X-Api-Key": api_key,
                     "Authorization": f"Bearer {api_key}"
                 }
-                async with session.get(me_url, headers=dc_headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                async with session.get(me_url, headers=dc_headers, timeout=aiohttp.ClientTimeout(total=6, connect=3)) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
                         if isinstance(data, dict) and data.get("balance") is not None:
@@ -3891,7 +3902,7 @@ async def fetch_provider_store_name(base_url, api_key):
         try:
             async with aiohttp.ClientSession() as session:
                 me_url = f"{base_url}/api/v1/me"
-                async with session.get(me_url, headers={"X-API-Key": api_key}, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                async with session.get(me_url, headers={"X-API-Key": api_key}, timeout=aiohttp.ClientTimeout(total=6, connect=3)) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
                         if isinstance(data, dict):
@@ -3912,23 +3923,33 @@ async def fetch_provider_store_name(base_url, api_key):
         return "WarzoneShop API"
 
     if is_aitoolify:
+        host_label = ""
+        try:
+            netloc = (urlparse(base_url).netloc or "").replace("www.", "")
+            if netloc.endswith(".aitoolifystudio.io"):
+                host_label = netloc.split(".aitoolifystudio.io")[0]
+            elif netloc:
+                host_label = netloc
+        except Exception:
+            host_label = ""
+        prefix = f"Aitoolify - {host_label}" if host_label else "Aitoolify"
         try:
             async with aiohttp.ClientSession() as session:
                 bal_url = f"{base_url}/api/reseller/v1/balance"
                 ai_headers = {"Authorization": f"Bearer {api_key}", "X-API-Key": api_key}
-                async with session.get(bal_url, headers=ai_headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                async with session.get(bal_url, headers=ai_headers, timeout=aiohttp.ClientTimeout(total=6, connect=3)) as resp:
                     if resp.status == 200:
                         data = await resp.json(content_type=None)
                         if isinstance(data, dict) and data.get("balance") is not None:
                             try:
                                 bal_val = float(data["balance"])
                                 curr = str(data.get("currency") or "USD").upper()
-                                return f"Aitoolify (${bal_val:.2f} {curr})"
+                                return f"{prefix} (${bal_val:.2f} {curr})"
                             except (ValueError, TypeError):
                                 pass
         except Exception:
             pass
-        return "Aitoolify Reseller API"
+        return f"{prefix} API"
     
     headers = {
         "Api-Key": api_key,
@@ -3954,13 +3975,13 @@ async def fetch_provider_store_name(base_url, api_key):
         async with aiohttp.ClientSession() as session:
             for url in endpoints:
                 try:
-                    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=4, connect=2)) as resp:
                         if resp.status == 200:
-                            data = await resp.json()
+                            data = await resp.json(content_type=None)
                             if is_supabase:
                                 return "Supabase Reseller API"
                             if isinstance(data, dict):
-                                if "roboticvn" in base_url or "/api/v2" in url:
+                                if "roboticvn" in base_url.lower() or "/api/v2" in url:
                                     cust = data.get('data') or data
                                     if isinstance(cust, dict):
                                         fn = cust.get('first_name') or ''
@@ -3975,18 +3996,14 @@ async def fetch_provider_store_name(base_url, api_key):
                                     return data['name']
                                 elif data.get('ok') and 'user' in data and isinstance(data['user'], dict):
                                     return f"Partner: {data['user'].get('first_name') or data['user'].get('username')}"
+                except (aiohttp.ClientConnectorError, asyncio.TimeoutError):
+                    break
                 except Exception:
                     continue
     except Exception:
         pass
     
-    try:
-        from urllib.parse import urlparse
-        parsed = urlparse(base_url)
-        domain = parsed.netloc or parsed.path
-        return domain.replace("www.", "")
-    except Exception:
-        return base_url
+    return _fallback_domain()
 
 async def fetch_provider_products(base_url, api_key, field_mapping=None, force_refresh=False, timeout=25.0):
     from providers_engine import get_provider_adapter
@@ -4215,10 +4232,46 @@ async def cb_admin_prov_delete(callback: CallbackQuery, lang='en'):
         return
         
     provider_id = int(callback.data.replace("admin_prov_delete_", ""))
+    from database import get_provider
+    prov = await get_provider(provider_id)
+    if not prov:
+        await callback.answer("❌ Provider not found", show_alert=True)
+        return
+
+    prov_dict = dict(prov)
+    display_name = prov_dict.get('store_name') or prov_dict.get('base_url') or f"#{provider_id}"
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⚠️ Confirm Delete / تأكيد الحذف", callback_data=f"admin_prov_delconfirm_{provider_id}")
+    kb.button(text="🔙 Cancel / إلغاء", callback_data=f"admin_prov_manage_{provider_id}")
+    kb.adjust(1)
+
+    warn_txt = (
+        f"⚠️ *هل أنت متأكد من حذف المزود؟*\n\n"
+        f"🔌 `{display_name}`\n"
+        f"🌐 `{prov_dict.get('base_url')}`\n\n"
+        f"سيتم حذف جميع المنتجات المستوردة المرتبطة بهذا المزود أيضاً."
+        if lang == 'ar' else
+        f"⚠️ *Confirm Provider Deletion?*\n\n"
+        f"🔌 `{display_name}`\n"
+        f"🌐 `{prov_dict.get('base_url')}`\n\n"
+        f"This will also remove all imported products linked to this provider."
+    )
+    await callback.message.edit_text(warn_txt, reply_markup=kb.as_markup(), parse_mode="Markdown")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_prov_delconfirm_"))
+async def cb_admin_prov_delconfirm(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+
+    provider_id = int(callback.data.replace("admin_prov_delconfirm_", ""))
     from database import delete_provider, get_providers
     await delete_provider(provider_id)
     await callback.answer("✅ Provider deleted successfully!", show_alert=True)
-    
+
     providers = await get_providers()
     text = get_text('prov_list_title', lang)
     await callback.message.edit_text(text, reply_markup=keyboards.get_providers_list_keyboard(providers, lang), parse_mode="Markdown")
@@ -4240,12 +4293,12 @@ async def process_provider_edit_key(message: Message, state: FSMContext, lang='e
     if not is_user_admin(message.from_user.id):
         return
         
-    new_key = message.text.strip()
+    new_key = (message.text or "").strip().strip("`").strip()
     data = await state.get_data()
     provider_id = data.get('edit_provider_id')
     await state.clear()
     
-    from database import get_provider, save_provider
+    from database import get_provider, update_provider_key
     prov = await get_provider(provider_id)
     if not prov:
         await message.answer("❌ Provider not found.")
@@ -4261,7 +4314,7 @@ async def process_provider_edit_key(message: Message, state: FSMContext, lang='e
     if products is None:
         await message.answer("❌ Connection test failed with new API key! Please check the key and try again.")
     else:
-        await save_provider(base_url, new_key, store_name=store_name)
+        await update_provider_key(provider_id, new_key, store_name=store_name)
         await message.answer("✅ API Key updated successfully for provider!")
 
 @router.callback_query(F.data.startswith("admin_prov_sync_"))
@@ -4367,8 +4420,19 @@ async def cb_admin_prov_pull(callback: CallbackQuery, state: FSMContext, lang='e
 async def process_provider_url(message: Message, state: FSMContext, lang='en'):
     if not is_user_admin(message.from_user.id):
         return
-        
-    url = message.text.strip()
+
+    import re
+    raw_text = (message.text or "").strip()
+    url_match = re.search(r'https?://[^\s<>"\'`]+', raw_text)
+    if url_match:
+        url = url_match.group(0).rstrip(".,);]")
+    else:
+        url = raw_text.strip("`").strip()
+
+    if not url or " " in url:
+        await message.answer("❌ Invalid URL. Please send only the provider Base URL (e.g. `https://example.com`).", parse_mode="Markdown")
+        return
+
     await state.update_data(prov_url=url)
     await state.set_state(ProvidersStates.waiting_for_key)
     await message.answer(get_text('prov_key_prompt', lang))
@@ -4378,9 +4442,13 @@ async def process_provider_key(message: Message, state: FSMContext, lang='en'):
     if not is_user_admin(message.from_user.id):
         return
         
-    key = message.text.strip()
+    key = (message.text or "").strip().strip("`").strip()
     data = await state.get_data()
     url = data.get('prov_url')
+    if not url or not key:
+        await state.clear()
+        await message.answer("❌ Session expired or empty API key. Please click '➕ Add New Provider' again.")
+        return
     
     await message.answer("⏳ Connecting to provider bot and verifying API key...")
     products = await fetch_provider_products(url, key)
@@ -4388,50 +4456,73 @@ async def process_provider_key(message: Message, state: FSMContext, lang='en'):
     if products is None:
         await message.answer("❌ Failed to connect to provider bot. Please verify the URL and Reseller API key, and try again by clicking 'Pull External Product'.")
         await state.clear()
-    elif len(products) == 0:
-        # Fetch remote store name and save provider
-        store_name = await fetch_provider_store_name(url, key)
-        from database import save_provider
-        await save_provider(url, key, store_name=store_name)
-        
+        return
+
+    # Fetch remote store name with a strict 12s cap so saving NEVER stalls
+    from urllib.parse import urlparse
+    from utils import normalize_provider_url
+    clean_url = normalize_provider_url(url)
+    try:
+        store_name = await asyncio.wait_for(fetch_provider_store_name(url, key), timeout=12.0)
+    except Exception:
+        parsed_u = urlparse(clean_url)
+        store_name = (parsed_u.netloc or clean_url).replace("www.", "")
+
+    # Persist provider reliably with explicit error reporting
+    from database import save_provider
+    try:
+        prov_id, was_created = await save_provider(url, key, store_name=store_name, return_meta=True)
+    except Exception as save_err:
+        logger.error(f"Failed to save provider {clean_url}: {save_err}")
+        await state.clear()
+        await message.answer(f"❌ Failed to save provider to database: `{save_err}`\nPlease try again.", parse_mode="Markdown")
+        return
+
+    status_ar = "تمت إضافة المزود وحفظه بنجاح" if was_created else "تم تحديث بيانات المزود الموجود بنجاح"
+    status_en = "Connected and saved NEW provider" if was_created else "Updated EXISTING provider (same URL)"
+
+    if len(products) == 0:
         empty_msg = {
             'ar': (
-                f"✅ *تم الاتصال وحفظ المزود بنجاح! ({store_name})*\n\n"
+                f"✅ *{status_ar}!*\n"
+                f"🔌 `{store_name}` (`#{prov_id}`)\n"
+                f"🌐 `{clean_url}`\n\n"
                 f"⚠️ *ملاحظة:* متجر المزود لا يحتوي على أي منتجات حالياً (0 منتج).\n"
                 f"قم بإضافة منتجات داخل البوت المزود، ثم اضغط '🔌 سحب منتج خارجي' لاستيرادها فوراً!"
             ),
             'en': (
-                f"✅ *Connected and saved provider successfully! ({store_name})*\n\n"
+                f"✅ *{status_en}!*\n"
+                f"🔌 `{store_name}` (`#{prov_id}`)\n"
+                f"🌐 `{clean_url}`\n\n"
                 f"⚠️ *Note:* The provider store currently has no products (0 products).\n"
                 f"Please add products in the provider bot, then click 'Pull External Product' to import them!"
             ),
             'ru': (
-                f"✅ *Поставщик успешно подключен! ({store_name})*\n\n"
-                f"⚠️ В магазине поставщика пока нет товаров (0 товаров).\n"
-                f"Добавьте товары в боте поставщика, затем нажмите 'Импортировать товары'!"
+                f"✅ *Поставщик успешно сохранён!* (`#{prov_id}`)\n"
+                f"🔌 `{store_name}`\n"
+                f"🌐 `{clean_url}`\n\n"
+                f"⚠️ В магазине поставщика пока нет товаров (0 товаров)."
             )
         }
-        await message.answer(empty_msg.get(lang, empty_msg['en']), reply_markup=keyboards.get_admin_back_keyboard(), parse_mode="Markdown")
+        await message.answer(empty_msg.get(lang, empty_msg['en']), reply_markup=keyboards.get_admin_back_keyboard(lang), parse_mode="Markdown")
         await state.clear()
     else:
-        # Fetch remote store name
-        store_name = await fetch_provider_store_name(url, key)
-        
-        from database import save_provider, get_providers
-        await save_provider(url, key, store_name=store_name)
-        
-        # Get the ID of the newly saved provider
-        providers = await get_providers()
-        prov_id = 1
-        from utils import normalize_provider_url
-        clean_url = normalize_provider_url(url)
-        for p in providers:
-            p_url = normalize_provider_url(p['base_url'])
-            if p_url == clean_url:
-                prov_id = p['id']
-                break
-                
+        # Clear waiting_for_key text state while keeping prov_products & prov_id in FSM data
+        await state.set_state(None)
         await state.update_data(prov_products=products, prov_id=prov_id)
+        saved_banner = (
+            f"✅ *{status_ar}!*\n"
+            f"🔌 `{store_name}` (`#{prov_id}`) — `{len(products)}` منتج\n"
+            f"🌐 `{clean_url}`"
+            if lang == 'ar' else
+            f"✅ *{status_en}!*\n"
+            f"🔌 `{store_name}` (`#{prov_id}`) — `{len(products)}` products\n"
+            f"🌐 `{clean_url}`"
+        )
+        try:
+            await message.answer(saved_banner, parse_mode="Markdown")
+        except Exception:
+            await message.answer(saved_banner, parse_mode=None)
         await message.answer(get_text('prov_select_product', lang), reply_markup=keyboards.get_provider_products_keyboard(products, lang))
 
 @router.callback_query(F.data.startswith("admin_prov_pg_"))
