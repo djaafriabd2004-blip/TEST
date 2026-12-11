@@ -202,7 +202,7 @@ AUTO_EMOJI_RULES: List[Tuple[str, str, str, Tuple[str, ...]]] = [
         "canva", "freepik", "envato", "shutterstock", "vecteezy", "motion array", "artlist",
         "epidemic", "design", "graphic", "canvas", "كانفا", "فريبيك", "انفاتو", "تصميم", "جرافيك", "مونتاج"
     )),
-    ("cat_vpn", "5276262671962892944", "🛡️", (
+    ("cat_vpn", "5472308992514464048", "🔐", (
         "vpn", "nordvpn", "surfshark", "expressvpn", "cyberghost", "mullvad", "protonvpn",
         "hma", "pia", "windscribe", "ipvanish", "proxy", "socks5", "antivirus", "kaspersky",
         "norton", "malwarebytes", "avast", "eset", "في بي ان", "بروكسي", "حماية", "مضاد فيروسات"
@@ -320,17 +320,24 @@ _COMPILED_RULES.sort(key=lambda r: (r[4], len(r[0])), reverse=True)
 def _keyword_matches(haystack_norm: str, keyword_norm: str) -> bool:
     if not haystack_norm or not keyword_norm:
         return False
-    if len(keyword_norm) <= 3:
-        # Short keywords (e.g. "ai", "vk", "ps4", "cod", "ton", "btc", "eth", "vpn")
-        # MUST match as whole tokens so "ai" never matches "email" or "paid"!
+    if keyword_norm.isascii():
+        # Multi-word ASCII phrases (e.g. "x premium", "prime video", "apple music") MUST start
+        # and end on token boundaries so "x premium" NEVER matches inside "netflix premium" or "xbox premium"!
+        if ' ' in keyword_norm:
+            return bool(re.search(rf'(?:^|\s){re.escape(keyword_norm)}(?:\s|$)', haystack_norm))
+        # Short ASCII tokens (<= 3 chars, e.g. "ai", "vk", "ton", "btc", "vpn"):
+        # require full token match (except "vpn" which may end a brand name like "SomeNewVPN")
+        if len(keyword_norm) <= 3:
+            if keyword_norm == "vpn":
+                return bool(re.search(r'(?:^|\s|[a-z0-9]+)vpn(?:\s|$)', haystack_norm))
+            return bool(re.search(rf'(?:^|\s){re.escape(keyword_norm)}(?:\s|$)', haystack_norm))
+        # Longer single-word ASCII keywords: require word boundary at start (prevents mid-word collisions)
+        return bool(re.search(rf'(?:^|\s){re.escape(keyword_norm)}', haystack_norm))
+
+    # Non-ASCII (Arabic/Russian): short tokens need token boundary; longer keywords match cleanly
+    if len(keyword_norm) <= 2:
         return bool(re.search(rf'(?:^|\s){re.escape(keyword_norm)}(?:\s|$)', haystack_norm))
-    if keyword_norm in haystack_norm:
-        # For ASCII words of length 4-5 (e.g. "mega", "kick", "line", "zoom", "mail"),
-        # prefer word boundary at start so "mail" doesn't match inside unrelated words
-        if keyword_norm.isascii() and len(keyword_norm) <= 5 and ' ' not in keyword_norm:
-            return bool(re.search(rf'(?:^|\s){re.escape(keyword_norm)}(?:s|es|\b|\s|$)', haystack_norm))
-        return True
-    return False
+    return keyword_norm in haystack_norm
 
 
 def match_auto_emoji(
