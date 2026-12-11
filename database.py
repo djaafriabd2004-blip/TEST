@@ -16,28 +16,57 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WELCOME_EMOJI_ID = "5373265917092316632"
 
+# Unified Apple SF Symbols (adaptive animated white vector icons — crisp on blue/green/red buttons)
+# 100% live-verified via Telegram Bot API getCustomEmojiStickers
 DEFAULT_BUTTON_EMOJIS = {
+    'shop': '6030573613357209704',          # 🛍️ Shopping Bag (SfSymbols)
+    'web_checkout': '5807928135139728476',  # 🌐 Web Grid Globe (SfSymbols)
+    'orders': '6024106569430472546',        # 📦 3D Package Box (SfSymbols)
+    'preorders': '5807879906951960923',     # ⏳ Hourglass (SfSymbols)
+    'charge': '6030443364178992166',        # 👛 Wallet (SfSymbols)
+    'referral': '6021344879689341042',      # 🔗 Chain Link (SfSymbols)
+    'support': '6023911174188308145',       # 🎧 Support Headset (SfSymbols)
+    'language': '6021458653373013164',      # 🌍 World Globe (SfSymbols)
+    'reseller_api': '6019290828759898301',  # 🔑 API Key (SfSymbols)
+    'admin': '6021582331251268218',         # ⚙️ Gear (SfSymbols)
+}
+
+# Legacy default IDs used solely to safely upgrade uncustomized rows in existing DBs
+_LEGACY_DEFAULT_BUTTON_EMOJIS = {
     'shop': '5395463407589672312',
     'orders': '6323328338123293863',
     'preorders': '5346135240043671045',
     'charge': '5384321407725358581',
     'referral': '5303328645329209869',
     'support': '5452026937172048380',
-    'language': '6000302531416688590',
+    'language': '6000302531416688590',      # Broken/deleted ID
     'reseller_api': '5287480366330816274',
     'admin': '5330399283030013876',
 }
 
+# Official Telegram FlagsEmoji animated flags (100% live-verified)
 DEFAULT_LANGUAGE_EMOJIS = {
-    'ar': '5188644677699510586',
-    'en': '5474446335744680905',
-    'fr': '5467600364033286654',
-    'zh': '5381995004329730721',
-    'ko': '5460972177974672624',
-    'hi': '5445209411029050250',
-    'ru': '5398017006165305287',
+    'ar': '5188644677699510586',  # 🇸🇦
+    'en': '5474446335744680905',  # 🇺🇸
+    'fr': '5467600364033286654',  # 🇫🇷
+    'zh': '5447548939844725331',  # 🇨🇳 (Fixed)
+    'ko': '5460922127974672624',  # 🇰🇷 (Fixed)
+    'hi': '5445209411029050250',  # 🇮🇳
+    'ru': '5398017006165305287',  # 🇷🇺
+    'pt': '5368543871133300316',  # 🇵🇹
+}
+
+_LEGACY_DEFAULT_LANGUAGE_EMOJIS = {
+    'zh': '5381995004329730721',  # Broken/deleted ID
+    'ko': '5460972177974672624',  # Broken/deleted ID
     'pt': '5382075788369605892',
 }
+
+# Cached runtime toggle so sync keyboard builders immediately respect admin custom_emojis_enabled
+_CUSTOM_EMOJIS_ENABLED_CACHE: bool = True
+
+def is_custom_emojis_enabled() -> bool:
+    return _CUSTOM_EMOJIS_ENABLED_CACHE
 
 async def db_init():
     if os.path.isdir(DB_NAME):
@@ -346,6 +375,7 @@ async def db_init():
             'auto_product_emojis_enabled': '0',
             'welcome_emoji_id': DEFAULT_WELCOME_EMOJI_ID,
             'btn_emoji_shop': DEFAULT_BUTTON_EMOJIS['shop'],
+            'btn_emoji_web_checkout': DEFAULT_BUTTON_EMOJIS['web_checkout'],
             'btn_emoji_orders': DEFAULT_BUTTON_EMOJIS['orders'],
             'btn_emoji_preorders': DEFAULT_BUTTON_EMOJIS['preorders'],
             'btn_emoji_charge': DEFAULT_BUTTON_EMOJIS['charge'],
@@ -359,6 +389,29 @@ async def db_init():
             default_settings[f'lang_emoji_{code}'] = val
         for key, val in default_settings.items():
             await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);", (key, val))
+
+        # Safely upgrade uncustomized legacy/broken default button & language emoji IDs
+        # (never overwrites custom IDs explicitly configured by the admin)
+        for k, old_id in _LEGACY_DEFAULT_BUTTON_EMOJIS.items():
+            new_id = DEFAULT_BUTTON_EMOJIS.get(k)
+            if new_id:
+                await db.execute(
+                    "UPDATE settings SET value = ? WHERE key = ? AND value = ?;",
+                    (new_id, f"btn_emoji_{k}", old_id),
+                )
+        for code, old_id in _LEGACY_DEFAULT_LANGUAGE_EMOJIS.items():
+            new_id = DEFAULT_LANGUAGE_EMOJIS.get(code)
+            if new_id:
+                await db.execute(
+                    "UPDATE settings SET value = ? WHERE key = ? AND value = ?;",
+                    (new_id, f"lang_emoji_{code}", old_id),
+                )
+
+        # Sync runtime cache for custom_emojis_enabled
+        global _CUSTOM_EMOJIS_ENABLED_CACHE
+        async with db.execute("SELECT value FROM settings WHERE key = 'custom_emojis_enabled';") as ce_cur:
+            ce_row = await ce_cur.fetchone()
+            _CUSTOM_EMOJIS_ENABLED_CACHE = (ce_row[0] != "0") if ce_row else True
             
         # Clear legacy hardcoded railway domain if present so it auto-detects dynamically
         await db.execute("UPDATE settings SET value = '' WHERE key = 'api_domain' AND value = 'worker-production-53ca.up.railway.app';")
@@ -411,6 +464,9 @@ async def get_setting(key, default=""):
             return row[0] if row else default
 
 async def set_setting(key, value):
+    global _CUSTOM_EMOJIS_ENABLED_CACHE
+    if key == "custom_emojis_enabled":
+        _CUSTOM_EMOJIS_ENABLED_CACHE = (str(value) != "0")
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);", (key, str(value)))
         await db.commit()
@@ -420,15 +476,18 @@ async def get_button_emojis():
     If custom emojis are disabled by admin, returns empty dict (standard unicode emojis used).
     Otherwise returns configured or default custom emojis.
     """
+    global _CUSTOM_EMOJIS_ENABLED_CACHE
     is_enabled = await get_setting("custom_emojis_enabled", "1")
+    _CUSTOM_EMOJIS_ENABLED_CACHE = (is_enabled != "0")
     if is_enabled == "0":
         return {}
 
     result = dict(DEFAULT_BUTTON_EMOJIS)
     keys = [
-        'btn_emoji_shop', 'btn_emoji_orders', 'btn_emoji_charge',
-        'btn_emoji_referral', 'btn_emoji_support', 'btn_emoji_language',
-        'btn_emoji_admin', 'btn_emoji_preorders', 'btn_emoji_reseller_api'
+        'btn_emoji_shop', 'btn_emoji_web_checkout', 'btn_emoji_orders',
+        'btn_emoji_charge', 'btn_emoji_referral', 'btn_emoji_support',
+        'btn_emoji_language', 'btn_emoji_admin', 'btn_emoji_preorders',
+        'btn_emoji_reseller_api'
     ]
     async with aiosqlite.connect(DB_NAME) as db:
         for key in keys:
@@ -442,6 +501,7 @@ async def get_button_emojis():
 
 async def reset_button_emojis_to_default():
     """Reset all button emojis, welcome emoji, and language flags to default preset values."""
+    global _CUSTOM_EMOJIS_ENABLED_CACHE
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('welcome_emoji_id', ?);", (DEFAULT_WELCOME_EMOJI_ID,))
         for k, v in DEFAULT_BUTTON_EMOJIS.items():
@@ -450,6 +510,7 @@ async def reset_button_emojis_to_default():
             await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);", (f"lang_emoji_{code}", v))
         await db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('custom_emojis_enabled', '1');")
         await db.commit()
+    _CUSTOM_EMOJIS_ENABLED_CACHE = True
 
 async def get_language_emojis():
     """Fetch all language flag custom emoji settings as a dict: {'en': '...', 'ar': '...', ...}"""

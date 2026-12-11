@@ -155,6 +155,82 @@ def strip_keyboard_custom_emojis(markup):
         )
     return markup
 
+
+# ==============================================================================
+# Live-Verified Custom Emojis for ALL User-Facing Inline & Action Buttons
+# - General UI buttons: Apple SF Symbols (animated adaptive pure-white vectors)
+# - Payment & Crypto buttons: Official Brand Logos (Binance, CryptoBot, USDT, LTC, TON)
+# - Telegram Stars & xRocket: Official Telegram RestrictedEmoji animated icons
+# ==============================================================================
+USER_UI_EMOJIS = {
+    # Shop & Product Actions
+    'shop':                  '6030573613357209704',  # 🛍️ Shopping Bag (SfSymbols)
+    'buy':                   '6030664675253820292',  # 🛒 Shopping Cart (SfSymbols)
+    'preorder':              '5807485774983077261',  # ⌛+ Hourglass Plus (SfSymbols)
+    'notify_stock':          '6021536113108196448',  # 🔔 Bell (SfSymbols)
+    'cancel_notify_stock':   '6021440013214948027',  # 🔕 Bell Slash (SfSymbols)
+    'back':                  '5807834672356400618',  # ↩️ Curved Back Arrow (SfSymbols)
+    'back_to_categories':    '5805509901048356965',  # ⬅️ Left Arrow (SfSymbols)
+    'download_txt':          '6021856393114426113',  # 📥 Download Tray (SfSymbols)
+    # Checkout & Payment Actions
+    'pay_balance':           '6030558512252197022',  # 💲 Dollar Coin (SfSymbols)
+    'pay_web_link':          '5807928135139728476',  # 🌐 Web Grid Globe (SfSymbols)
+    'stars':                 '5435957248314579621',  # ⭐️ Golden Animated Star (RestrictedEmoji)
+    'pay_binance':           '5384321407725358581',  # 🔶 Official Binance Logo (PremiumCryptoEmoji)
+    'other_payment_methods': '6030410254276106984',  # 💳 Credit Card (SfSymbols)
+    'cryptobot':             '5361914370068613491',  # 🤖 Official CryptoBot Logo (CryptoBotEmoji)
+    'xrocket':               '5445284980978621387',  # 🚀 Animated Rocket (RestrictedEmoji)
+    'cryptotransfer':        '6030749599642164110',  # 🪙 Crypto Coin (SfSymbols)
+    'pay_now':               '6023761060786346622',  # ⚡️ Lightning Bolt (SfSymbols)
+    'check_payment':         '5807492110059838726',  # 🔄 Refresh Arrows (SfSymbols)
+    'coin_usdt':             '5188337059256877856',  # 💵 Official USDT Tether Logo (PremiumCryptoEmoji)
+    'coin_ltc':              '5188631500739856155',  # 🪙 Official Litecoin LTC Logo (PremiumCryptoEmoji)
+    'coin_ton':              '5373191721532280295',  # 💎 Official TON Logo (PremiumCryptoEmoji)
+    # Support, Pre-orders, Reseller API, Force-Sub
+    'contact_support':       '6030863729808120196',  # 💬 Chat Bubble (SfSymbols)
+    'cancel':                '5807692706507399432',  # ✖️ Crisp X Cross (SfSymbols)
+    'generate_api_key':      '5807642902066634351',  # ➕ Plus (SfSymbols)
+    'regenerate_api_key':    '5807900819147724161',  # 🔄 Circular Refresh (SfSymbols)
+    'revoke_api_key':        '6021413766669801212',  # 🗑 Trash Can (SfSymbols)
+    'download_api_doc':      '6021454607513819417',  # 📜 Document Scroll (SfSymbols)
+    'channel':               '6021726637857446455',  # 📣 Megaphone (SfSymbols)
+    'verify_sub':            '6019175208240289774',  # ✅ Verified Checkmark Badge (SfSymbols)
+}
+
+
+def _ui_custom_emojis_enabled() -> bool:
+    try:
+        from database import is_custom_emojis_enabled
+        return bool(is_custom_emojis_enabled())
+    except Exception:
+        return True
+
+
+def build_ui_button_kwargs(text: str, emoji_key: str, *, style: str = None, **extra) -> dict:
+    """Builds button kwargs with a verified custom emoji icon (and strips duplicate leading standard emoji)."""
+    kwargs = dict(extra)
+    if style:
+        kwargs["style"] = style
+    eid = USER_UI_EMOJIS.get(emoji_key) if _ui_custom_emojis_enabled() else None
+    if is_valid_custom_emoji_id(eid):
+        clean_txt = strip_leading_emoji(text)
+        kwargs["text"] = clean_txt or text
+        kwargs["icon_custom_emoji_id"] = str(eid).strip()
+    else:
+        kwargs["text"] = text
+    return kwargs
+
+
+def add_ui_button(builder, text: str, emoji_key: str, *, style: str = None, **extra):
+    """Adds a styled button with a verified custom emoji icon to an InlineKeyboardBuilder."""
+    builder.button(**build_ui_button_kwargs(text, emoji_key, style=style, **extra))
+
+
+def make_ui_inline_button(text: str, emoji_key: str, *, style: str = None, **extra) -> InlineKeyboardButton:
+    """Creates a standalone InlineKeyboardButton with a verified custom emoji icon."""
+    return InlineKeyboardButton(**build_ui_button_kwargs(text, emoji_key, style=style, **extra))
+
+
 def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enabled=True, **kwargs) -> ReplyKeyboardMarkup:
     builder = ReplyKeyboardBuilder()
     if button_emojis is None:
@@ -180,15 +256,15 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
     for text_key, emoji_key, style in buttons:
         raw_text = get_text(text_key, lang)
         emoji_id = button_emojis.get(emoji_key)
-        kwargs = {}
+        btn_kwargs = {}
         if style:
-            kwargs["style"] = style
-        if emoji_id:
-            kwargs["icon_custom_emoji_id"] = emoji_id
-            kwargs["text"] = strip_leading_emoji(raw_text)
+            btn_kwargs["style"] = style
+        if is_valid_custom_emoji_id(emoji_id):
+            btn_kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
+            btn_kwargs["text"] = strip_leading_emoji(raw_text) or raw_text
         else:
-            kwargs["text"] = raw_text
-        builder.button(**kwargs)
+            btn_kwargs["text"] = raw_text
+        builder.button(**btn_kwargs)
     
     if global_web_enabled:
         builder.adjust(1, 2, 2, 2, 2)
@@ -200,9 +276,9 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
         admin_raw = get_text('btn_admin_panel', lang)
         admin_emoji = button_emojis.get('admin')
         admin_kwargs = {"style": "danger"}
-        if admin_emoji:
-            admin_kwargs["icon_custom_emoji_id"] = admin_emoji
-            admin_kwargs["text"] = strip_leading_emoji(admin_raw)
+        if is_valid_custom_emoji_id(admin_emoji):
+            admin_kwargs["icon_custom_emoji_id"] = str(admin_emoji).strip()
+            admin_kwargs["text"] = strip_leading_emoji(admin_raw) or admin_raw
         else:
             admin_kwargs["text"] = admin_raw
         builder.row(KeyboardButton(**admin_kwargs))
@@ -227,8 +303,8 @@ def get_language_keyboard(lang_emojis=None) -> InlineKeyboardMarkup:
     
     for code, full_text, clean_text in langs:
         emoji_id = lang_emojis.get(code)
-        if emoji_id:
-            builder.button(text=clean_text, callback_data=f"set_lang_{code}", icon_custom_emoji_id=str(emoji_id), style="primary")
+        if is_valid_custom_emoji_id(emoji_id):
+            builder.button(text=clean_text, callback_data=f"set_lang_{code}", icon_custom_emoji_id=str(emoji_id).strip(), style="primary")
         else:
             builder.button(text=full_text, callback_data=f"set_lang_{code}", style="primary")
             
@@ -272,7 +348,7 @@ def get_products_keyboard(products, stock_counts=None, lang='en', category_id=No
         builder.button(**kwargs)
         
     if category_id is not None:
-        builder.button(text=get_text('btn_back_to_categories', lang), callback_data="shop_categories", style="danger")
+        add_ui_button(builder, get_text('btn_back_to_categories', lang), 'back_to_categories', callback_data="shop_categories", style="danger")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -329,16 +405,16 @@ def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, l
 def get_product_view_keyboard(product_id, has_stock, lang='en', is_subscribed=False, category_id=None) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if has_stock:
-        builder.button(text=get_text('btn_buy', lang), callback_data=f"prod_buy_{product_id}", style="success", icon_custom_emoji_id="5368324170671202286")
+        add_ui_button(builder, get_text('btn_buy', lang), 'buy', callback_data=f"prod_buy_{product_id}", style="success")
     else:
         # Out of stock: Show Pre-order reservation button AND subscribe notifications button
-        builder.button(text=get_text('btn_preorder', lang), callback_data=f"prod_preorder_{product_id}", style="success")
+        add_ui_button(builder, get_text('btn_preorder', lang), 'preorder', callback_data=f"prod_preorder_{product_id}", style="success")
         if is_subscribed:
-            builder.button(text=get_text('btn_cancel_notify_stock', lang), callback_data=f"notify_unsub_{product_id}", style="danger")
+            add_ui_button(builder, get_text('btn_cancel_notify_stock', lang), 'cancel_notify_stock', callback_data=f"notify_unsub_{product_id}", style="danger")
         else:
-            builder.button(text=get_text('btn_notify_stock', lang), callback_data=f"notify_sub_{product_id}", style="primary")
+            add_ui_button(builder, get_text('btn_notify_stock', lang), 'notify_stock', callback_data=f"notify_sub_{product_id}", style="primary")
     back_cb = f"cat_view_{category_id}" if category_id else "shop_list"
-    builder.button(text=get_text('btn_back', lang), callback_data=back_cb, style="danger")
+    add_ui_button(builder, get_text('btn_back', lang), 'back', callback_data=back_cb, style="danger")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -347,57 +423,57 @@ def get_checkout_keyboard(product_id, qty, balance, price_to_pay, lang='en', pay
     
     # 1. Pay with Balance (if user balance is enough)
     if round(balance, 2) >= price_to_pay:
-        builder.button(text=get_text('btn_pay_balance', lang, balance=balance), callback_data=f"chk_bal_{product_id}_{qty}", style="success")
+        add_ui_button(builder, get_text('btn_pay_balance', lang, balance=balance), 'pay_balance', callback_data=f"chk_bal_{product_id}_{qty}", style="success")
         
     # 2. When pay_url is enabled: show web link (opens in browser) and Stars only (hide other payment methods)
     if pay_url:
-        builder.button(text=get_text('btn_pay_web_link', lang, price=price_to_pay), url=pay_url, style="success")
+        add_ui_button(builder, get_text('btn_pay_web_link', lang, price=price_to_pay), 'pay_web_link', url=pay_url, style="success")
         if stars_enabled:
             stars_text = get_text('btn_pay_stars', lang, stars=stars_amount) if stars_amount > 0 else get_text('btn_stars', lang)
-            builder.button(text=stars_text, callback_data=f"chk_stars_{product_id}_{qty}", style="primary")
+            add_ui_button(builder, stars_text, 'stars', callback_data=f"chk_stars_{product_id}_{qty}", style="primary")
     else:
         # Fallback when web link is disabled: show legacy in-bot payment options
-        builder.button(text=get_text('btn_pay_binance', lang), callback_data=f"chk_bin_{product_id}_{qty}", style="primary")
+        add_ui_button(builder, get_text('btn_pay_binance', lang), 'pay_binance', callback_data=f"chk_bin_{product_id}_{qty}", style="primary")
         if stars_enabled:
             stars_text = get_text('btn_pay_stars', lang, stars=stars_amount) if stars_amount > 0 else get_text('btn_stars', lang)
-            builder.button(text=stars_text, callback_data=f"chk_stars_{product_id}_{qty}", style="primary")
-        builder.button(text=get_text('btn_other_payment_methods', lang), callback_data="charge_menu", style="primary")
+            add_ui_button(builder, stars_text, 'stars', callback_data=f"chk_stars_{product_id}_{qty}", style="primary")
+        add_ui_button(builder, get_text('btn_other_payment_methods', lang), 'other_payment_methods', callback_data="charge_menu", style="primary")
         
     # Back button
-    builder.button(text=get_text('btn_back', lang), callback_data=f"prod_view_{product_id}", style="danger")
+    add_ui_button(builder, get_text('btn_back', lang), 'back', callback_data=f"prod_view_{product_id}", style="danger")
     builder.adjust(1)
     return builder.as_markup()
 
 def get_binance_id_checkout_keyboard(product_id, qty, lang='en') -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text=get_text('btn_check_payment', lang), callback_data=f"chk_verify_binid_{product_id}_{qty}", style="success")
-    builder.button(text=get_text('btn_back', lang), callback_data=f"prod_view_{product_id}", style="danger")
+    add_ui_button(builder, get_text('btn_check_payment', lang), 'check_payment', callback_data=f"chk_verify_binid_{product_id}_{qty}", style="success")
+    add_ui_button(builder, get_text('btn_back', lang), 'back', callback_data=f"prod_view_{product_id}", style="danger")
     builder.adjust(1)
     return builder.as_markup()
 
 def get_charge_methods_keyboard(lang='en', stars_enabled=True, cryptobot_enabled=False, cryptotransfer_enabled=False, xrocket_enabled=False, global_web_enabled=True) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if global_web_enabled:
-        builder.button(text=get_text('btn_global_web', lang), callback_data="charge_global_web", style="primary")
+        add_ui_button(builder, get_text('btn_global_web', lang), 'pay_web_link', callback_data="charge_global_web", style="primary")
     if stars_enabled:
-        builder.button(text=get_text('btn_stars', lang), callback_data="charge_stars", style="primary")
+        add_ui_button(builder, get_text('btn_stars', lang), 'stars', callback_data="charge_stars", style="primary")
     if cryptobot_enabled:
-        builder.button(text=get_text('btn_cryptobot', lang), callback_data="charge_cryptobot", style="primary")
+        add_ui_button(builder, get_text('btn_cryptobot', lang), 'cryptobot', callback_data="charge_cryptobot", style="primary")
     if xrocket_enabled:
-        builder.button(text=get_text('btn_xrocket', lang), callback_data="charge_xrocket", style="primary")
+        add_ui_button(builder, get_text('btn_xrocket', lang), 'xrocket', callback_data="charge_xrocket", style="primary")
     if cryptotransfer_enabled:
-        builder.button(text=get_text('btn_cryptotransfer', lang), callback_data="charge_cryptotransfer", style="primary")
-    builder.button(text=get_text('btn_back', lang), callback_data="cancel_charge", style="danger")
+        add_ui_button(builder, get_text('btn_cryptotransfer', lang), 'cryptotransfer', callback_data="charge_cryptotransfer", style="primary")
+    add_ui_button(builder, get_text('btn_back', lang), 'back', callback_data="cancel_charge", style="danger")
     builder.adjust(1)
     return builder.as_markup()
 
 def get_crypto_coins_keyboard(lang='en') -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(text="USDT BEP20", callback_data="crypto_coin_USDT", style="primary")
-    builder.button(text="Litecoin (LTC)", callback_data="crypto_coin_LTC", style="primary")
-    builder.button(text="TON", callback_data="crypto_coin_TON", style="primary")
-    builder.button(text="Binance ID / Pay (USDT)", callback_data="crypto_coin_BINANCE", style="primary")
-    builder.button(text=get_text('btn_back', lang), callback_data="charge_menu", style="danger")
+    add_ui_button(builder, "USDT BEP20", 'coin_usdt', callback_data="crypto_coin_USDT", style="primary")
+    add_ui_button(builder, "Litecoin (LTC)", 'coin_ltc', callback_data="crypto_coin_LTC", style="primary")
+    add_ui_button(builder, "TON", 'coin_ton', callback_data="crypto_coin_TON", style="primary")
+    add_ui_button(builder, "Binance ID / Pay (USDT)", 'pay_binance', callback_data="crypto_coin_BINANCE", style="primary")
+    add_ui_button(builder, get_text('btn_back', lang), 'back', callback_data="charge_menu", style="danger")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -655,11 +731,11 @@ def get_admin_api_key_revoke_keyboard(keys_list, lang='en') -> InlineKeyboardMar
 def get_user_api_key_keyboard(has_key=False, lang='en') -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     if not has_key:
-        builder.button(text=get_text('btn_generate_api_key', lang), callback_data="user_api_key_gen", style="success")
+        add_ui_button(builder, get_text('btn_generate_api_key', lang), 'generate_api_key', callback_data="user_api_key_gen", style="success")
     else:
-        builder.button(text=get_text('btn_regenerate_api_key', lang), callback_data="user_api_key_regen", style="primary")
-        builder.button(text=get_text('btn_revoke_api_key', lang), callback_data="user_api_key_revoke", style="danger")
-    builder.button(text=get_text('btn_download_api_doc', lang), callback_data="user_api_key_doc", style="primary")
+        add_ui_button(builder, get_text('btn_regenerate_api_key', lang), 'regenerate_api_key', callback_data="user_api_key_regen", style="primary")
+        add_ui_button(builder, get_text('btn_revoke_api_key', lang), 'revoke_api_key', callback_data="user_api_key_revoke", style="danger")
+    add_ui_button(builder, get_text('btn_download_api_doc', lang), 'download_api_doc', callback_data="user_api_key_doc", style="primary")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -802,7 +878,7 @@ async def get_force_sub_keyboard(bot, channels: list, lang='en') -> InlineKeyboa
                 user_part = clean_ch.replace("@", "")
                 url = f"https://t.me/{user_part}"
                 
-        builder.button(text=title, url=url, style="primary")
+        add_ui_button(builder, title, 'channel', url=url, style="primary")
         
     verify_text = {
         'ar': "✅ تحقق من الاشتراك",
@@ -810,7 +886,7 @@ async def get_force_sub_keyboard(bot, channels: list, lang='en') -> InlineKeyboa
         'ru': "✅ Проверить подписку"
     }.get(lang, "✅ Verify Subscription")
     
-    builder.button(text=verify_text, callback_data="check_subscription", style="success")
+    add_ui_button(builder, verify_text, 'verify_sub', callback_data="check_subscription", style="success")
     builder.adjust(1)
     return builder.as_markup()
 

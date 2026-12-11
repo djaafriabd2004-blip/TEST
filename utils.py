@@ -807,8 +807,9 @@ async def start_auto_sales_proof_loop(bot):
                 f"──────────────────\n"
                 f"👉 <i>Want to buy? Visit our bot:</i> @{bot_username}"
             )
+            from keyboards import make_ui_inline_button
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🛍️ Shop Now", url=f"https://t.me/{bot_username}")]
+                [make_ui_inline_button("🛍️ Shop Now", 'shop', url=f"https://t.me/{bot_username}", style="success")]
             ])
 
             await send_message_with_retry(bot.send_message, chat_id=news_channel, text=sale_text, parse_mode="HTML", reply_markup=kb)
@@ -1004,9 +1005,10 @@ async def publish_available_products_catalog(
             "messages": [],
         }
 
+    from keyboards import make_ui_inline_button
     btn_label = "🛍️ تسوق الآن / Shop Now" if lang == "ar" else "🛍️ Shop Now"
     kb = (
-        InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn_label, url=f"https://t.me/{bot_username}")]])
+        InlineKeyboardMarkup(inline_keyboard=[[make_ui_inline_button(btn_label, 'shop', url=f"https://t.me/{bot_username}", style="success")]])
         if bot_username
         else None
     )

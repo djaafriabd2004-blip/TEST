@@ -691,6 +691,7 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
         welcome_eid = await get_setting('welcome_emoji_id', DEFAULT_WELCOME_EMOJI_ID if custom_enabled == '1' else '')
         btn_names = {
             'shop': get_text('btn_shop', lang),
+            'web_checkout': get_text('btn_web_checkout', lang),
             'orders': get_text('btn_my_orders', lang),
             'preorders': get_text('btn_my_preorders', lang),
             'charge': get_text('btn_charge_balance', lang),
@@ -764,7 +765,7 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             builder.button(text=f"🚩 {l_label}", callback_data=f"admin_set_btn_emoji_lang_{l_code}")
             
         builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-        builder.adjust(1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 1, 2, 2, 2, 2, 1)
+        builder.adjust(1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
         return text, builder.as_markup()
     
     builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
@@ -2195,6 +2196,7 @@ async def cb_admin_set_btn_emoji(callback: CallbackQuery, state: FSMContext, lan
     btn_names = {
         'welcome': {'en': "🔷 Welcome", 'ar': "🔷 الترحيب", 'ru': "🔷 Приветствие"},
         'shop': {'en': "🛒 Shop", 'ar': "🛒 المتجر", 'ru': "🛒 Магазин"},
+        'web_checkout': {'en': "🌐 Web Checkout", 'ar': "🌐 موقع الدفع والشحن", 'ru': "🌐 Оплата на сайте"},
         'orders': {'en': "📦 My Orders", 'ar': "📦 مشترياتي", 'ru': "📦 Мои заказы"},
         'preorders': {'en': "⏳ My Pre-orders", 'ar': "⏳ حجوزاتي", 'ru': "⏳ Мои предзаказы"},
         'charge': {'en': "💳 Charge", 'ar': "💳 شحن الرصيد", 'ru': "💳 Пополнить"},
@@ -2279,7 +2281,7 @@ async def process_btn_emoji(message: Message, state: FSMContext, lang='en'):
         await set_setting(f"btn_emoji_{btn_key}", custom_emoji_id)
     
     btn_names = {
-        'welcome': "🔷 Welcome", 'shop': "🛒 Shop", 'orders': "📦 Orders",
+        'welcome': "🔷 Welcome", 'shop': "🛒 Shop", 'web_checkout': "🌐 Web Checkout", 'orders': "📦 Orders",
         'preorders': "⏳ Pre-orders", 'charge': "💳 Charge", 'referral': "👥 Referral",
         'support': "🎧 Support", 'language': "🌐 Language", 'reseller_api': "🔑 Reseller API",
         'admin': "⚙️ Admin", 'lang_en': "🇺🇸 English Flag", 'lang_ar': "🇸🇦 Arabic Flag",
