@@ -343,6 +343,7 @@ async def db_init():
             'binance_pay_base_url': 'https://bpay.binanceapi.com',
             'grouping_enabled': '0',
             'custom_emojis_enabled': '1',
+            'auto_product_emojis_enabled': '0',
             'welcome_emoji_id': DEFAULT_WELCOME_EMOJI_ID,
             'btn_emoji_shop': DEFAULT_BUTTON_EMOJIS['shop'],
             'btn_emoji_orders': DEFAULT_BUTTON_EMOJIS['orders'],
@@ -558,7 +559,14 @@ async def get_users_with_balance():
 
 # Product Helpers
 async def add_product(name_ar, name_en, name_ru, description_ar, description_en, description_ru, price, custom_emoji_id=None, description_entities_ar=None, description_entities_en=None, description_entities_ru=None):
-    async with aiosqlite.connect(DB_NAME) as db:
+    from emoji_engine import is_valid_custom_emoji_id, match_auto_emoji
+    if not is_valid_custom_emoji_id(custom_emoji_id):
+        custom_emoji_id = None
+        if (await get_setting("auto_product_emojis_enabled", "0")) == "1":
+            custom_emoji_id, _ = match_auto_emoji(name_en, name_ar, name_ru, is_category=False)
+
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("""
             INSERT INTO products (name_ar, name_en, name_ru, description_ar, description_en, description_ru, price, custom_emoji_id, description_entities_ar, description_entities_en, description_entities_ru)
@@ -1105,6 +1113,12 @@ async def add_imported_product(
     pricing_type='fixed', margin_value=0.0, min_price=0.0, last_provider_cost=0.0,
     requires_email=0
 ):
+    from emoji_engine import is_valid_custom_emoji_id, match_auto_emoji
+    if not is_valid_custom_emoji_id(custom_emoji_id):
+        custom_emoji_id = None
+        if (await get_setting("auto_product_emojis_enabled", "0")) == "1":
+            custom_emoji_id, _ = match_auto_emoji(name_en, name_ar, name_ru, is_category=False)
+
     async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
         await db.execute("PRAGMA busy_timeout = 30000;")
         cursor = await db.execute("""
@@ -1206,7 +1220,16 @@ async def get_category(cat_id):
             return await cursor.fetchone()
 
 async def add_category(name_en, name_ar, name_ru, icon_emoji='📁', sort_order=0, custom_emoji_id=None):
-    async with aiosqlite.connect(DB_NAME) as db:
+    from emoji_engine import is_valid_custom_emoji_id, match_auto_emoji
+    if not is_valid_custom_emoji_id(custom_emoji_id):
+        custom_emoji_id = None
+        if (await get_setting("auto_product_emojis_enabled", "0")) == "1":
+            custom_emoji_id, auto_uni = match_auto_emoji(name_en, name_ar, name_ru, is_category=True)
+            if not icon_emoji or icon_emoji == '📁':
+                icon_emoji = auto_uni
+
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
         cursor = await db.execute(
             "INSERT INTO categories (name_en, name_ar, name_ru, icon_emoji, custom_emoji_id, sort_order) VALUES (?, ?, ?, ?, ?, ?);",
             (name_en, name_ar, name_ru, icon_emoji, custom_emoji_id, sort_order)

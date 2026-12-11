@@ -59,6 +59,19 @@ async def main():
     from utils import start_auto_sales_proof_loop, start_auto_catalog_post_loop
     asyncio.create_task(start_auto_sales_proof_loop(bot))
     asyncio.create_task(start_auto_catalog_post_loop(bot))
+
+    # Optional auto custom-emoji sync on startup (runs ONLY if admin enabled auto_product_emojis_enabled)
+    async def _startup_auto_emoji_sync():
+        await asyncio.sleep(5)
+        try:
+            from database import get_setting
+            if (await get_setting("auto_product_emojis_enabled", "0")) == "1":
+                from emoji_engine import auto_assign_all_emojis
+                await auto_assign_all_emojis(bot=bot, overwrite=False)
+        except Exception as e:
+            logger.warning(f"Startup auto-emoji sync error: {e}")
+
+    asyncio.create_task(_startup_auto_emoji_sync())
     
     # Start the REST API web server in background
     from api import create_api_app

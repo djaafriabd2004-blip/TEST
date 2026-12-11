@@ -1,10 +1,41 @@
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
 from localization import get_text, strip_leading_emoji, SUPPORTED_LANGUAGES
+from emoji_engine import is_valid_custom_emoji_id
 try:
     import bot_config as config
 except ImportError:
     import config
+
+
+def strip_keyboard_custom_emojis(markup):
+    """Returns a safe copy of InlineKeyboardMarkup / ReplyKeyboardMarkup with icon_custom_emoji_id removed."""
+    if isinstance(markup, InlineKeyboardMarkup):
+        clean_rows = []
+        for row in markup.inline_keyboard:
+            clean_row = []
+            for btn in row:
+                data = btn.model_dump(exclude_none=True)
+                data.pop("icon_custom_emoji_id", None)
+                clean_row.append(InlineKeyboardButton(**data))
+            clean_rows.append(clean_row)
+        return InlineKeyboardMarkup(inline_keyboard=clean_rows)
+    if isinstance(markup, ReplyKeyboardMarkup):
+        clean_rows = []
+        for row in markup.keyboard:
+            clean_row = []
+            for btn in row:
+                data = btn.model_dump(exclude_none=True)
+                data.pop("icon_custom_emoji_id", None)
+                clean_row.append(KeyboardButton(**data))
+            clean_rows.append(clean_row)
+        return ReplyKeyboardMarkup(
+            keyboard=clean_rows,
+            resize_keyboard=markup.resize_keyboard,
+            one_time_keyboard=markup.one_time_keyboard,
+            selective=markup.selective,
+        )
+    return markup
 
 def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enabled=True, **kwargs) -> ReplyKeyboardMarkup:
     builder = ReplyKeyboardBuilder()
@@ -108,8 +139,8 @@ def get_products_keyboard(products, stock_counts=None, lang='en', category_id=No
             "callback_data": f"prod_view_{product['id']}",
             "style": style
         }
-        if emoji_id:
-            kwargs["icon_custom_emoji_id"] = emoji_id
+        if is_valid_custom_emoji_id(emoji_id):
+            kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
         
         builder.button(**kwargs)
         
@@ -131,8 +162,8 @@ def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, l
         c_name = cat_dict.get(f'name_{lang}') or cat_dict.get('name_en')
         c_emoji = cat_dict.get('icon_emoji') or '📁'
         c_custom_eid = cat_dict.get('custom_emoji_id')
-        if c_custom_eid:
-            builder.button(text=f"{c_name}", callback_data=f"cat_view_{cat_dict['id']}", icon_custom_emoji_id=str(c_custom_eid), style="primary")
+        if is_valid_custom_emoji_id(c_custom_eid):
+            builder.button(text=f"{c_name}", callback_data=f"cat_view_{cat_dict['id']}", icon_custom_emoji_id=str(c_custom_eid).strip(), style="primary")
         else:
             builder.button(text=f"{c_emoji} {c_name}", callback_data=f"cat_view_{cat_dict['id']}", style="primary")
         
@@ -152,8 +183,8 @@ def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, l
             "callback_data": f"prod_view_{product['id']}",
             "style": style
         }
-        if emoji_id:
-            kwargs["icon_custom_emoji_id"] = emoji_id
+        if is_valid_custom_emoji_id(emoji_id):
+            kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
             
         builder.button(**kwargs)
         
@@ -694,8 +725,8 @@ def get_admin_manage_categories_keyboard(categories, grouping_enabled='0', hide_
         cat_name = cat_dict.get(f'name_{lang}') or cat_dict.get('name_en')
         cat_emoji = cat_dict.get('icon_emoji') or '📁'
         c_custom_eid = cat_dict.get('custom_emoji_id')
-        if c_custom_eid:
-            builder.button(text=f"{cat_name}", callback_data=f"admin_cat_view_{cat_dict['id']}", icon_custom_emoji_id=str(c_custom_eid))
+        if is_valid_custom_emoji_id(c_custom_eid):
+            builder.button(text=f"{cat_name}", callback_data=f"admin_cat_view_{cat_dict['id']}", icon_custom_emoji_id=str(c_custom_eid).strip())
         else:
             builder.button(text=f"{cat_emoji} {cat_name}", callback_data=f"admin_cat_view_{cat_dict['id']}")
     builder.button(text=get_text('btn_admin_back', lang), callback_data="admin_manage_products")
@@ -722,8 +753,8 @@ def get_admin_product_categories_picker(product_id, categories, current_cat_id=N
         c_emoji = cat_dict.get('icon_emoji') or '📁'
         c_custom_eid = cat_dict.get('custom_emoji_id')
         mark = "✅ " if current_cat_id == c_id else ""
-        if c_custom_eid:
-            builder.button(text=f"{mark}{c_name}", callback_data=f"admin_set_pcat_{product_id}_{c_id}", icon_custom_emoji_id=str(c_custom_eid))
+        if is_valid_custom_emoji_id(c_custom_eid):
+            builder.button(text=f"{mark}{c_name}", callback_data=f"admin_set_pcat_{product_id}_{c_id}", icon_custom_emoji_id=str(c_custom_eid).strip())
         else:
             builder.button(text=f"{mark}{c_emoji} {c_name}", callback_data=f"admin_set_pcat_{product_id}_{c_id}")
     builder.button(text=get_text('btn_admin_back', lang), callback_data=f"admin_prod_view_{product_id}")

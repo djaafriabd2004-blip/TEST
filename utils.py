@@ -696,6 +696,13 @@ async def send_message_with_retry(send_func, *args, retries=3, delay=1.5, **kwar
                     return await send_func(*args, **working_kwargs)
                 except Exception as eff_e:
                     logger.warning(f"Retry without message_effect_id failed: {eff_e}")
+            if ("custom_emoji" in err_str or "document_invalid" in err_str) and working_kwargs.get("reply_markup") is not None:
+                try:
+                    from keyboards import strip_keyboard_custom_emojis
+                    working_kwargs["reply_markup"] = strip_keyboard_custom_emojis(working_kwargs["reply_markup"])
+                    return await send_func(*args, **working_kwargs)
+                except Exception as emoji_kb_e:
+                    logger.warning(f"Retry without keyboard custom emojis failed: {emoji_kb_e}")
             if ("can't parse entities" in err_str or "entity" in err_str or "find end of the entity" in err_str) and "parse_mode" in working_kwargs:
                 working_kwargs["parse_mode"] = None
                 try:

@@ -710,9 +710,17 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             ('ru', "🇷🇺 Русский"),
             ('pt', "🇵🇹 Português"),
         ]
+        auto_prod_emojis = await get_setting("auto_product_emojis_enabled", "0")
+        auto_prod_status = ("🟢 " + get_text('status_enabled', lang)) if auto_prod_emojis == "1" else ("🔴 " + get_text('status_disabled', lang))
         status_mode = ("🟢 " + get_text('status_enabled', lang)) if custom_enabled == "1" else ("🔴 " + get_text('status_disabled', lang))
         w_status = f"`{welcome_eid[:12]}...`" if welcome_eid else "❌ None"
         text = get_text('admin_settings_emoji_title', lang) + f" ({status_mode})\n\n"
+        if lang == 'ar':
+            text += f"✨ *الإيموجيات التلقائية للمنتجات والفئات:* {auto_prod_status}\n"
+            text += "_(اختيارية ومطفأة افتراضياً — عند التفعيل يضع البوت تلقائياً شعار العلامة/الفئة المعتمد من تيليجرام)_\n"
+        else:
+            text += f"✨ *Auto Product & Category Emojis:* {auto_prod_status}\n"
+            text += "_(Optional, OFF by default — automatically assigns Telegram-verified brand/category icons)_\n"
         text += f"🔷 *Welcome Emoji:* {w_status}\n"
         text += "──────────────\n"
         text += "*🔘 Main Menu Buttons:*\n"
@@ -728,6 +736,20 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             l_status = f"`{l_eid[:12]}...`" if l_eid else "❌ Default"
             text += f"▫️ {l_label}: {l_status}\n"
         
+        # Auto product/category emojis controls (optional, OFF by default)
+        builder.button(
+            text=(f"✨ إيموجيات المنتجات والفئات التلقائية: {auto_prod_status}" if lang == 'ar' else f"✨ Auto Product/Category Emojis: {auto_prod_status}"),
+            callback_data="admin_toggle_auto_product_emojis"
+        )
+        builder.button(
+            text=("🪄 تطبيق الإيموجيات التلقائية (النواقص فقط)" if lang == 'ar' else "🪄 Auto-Fill Missing Product/Category Emojis"),
+            callback_data="admin_auto_emoji_fill"
+        )
+        builder.button(
+            text=("♻️ إعادة توزيع الإيموجيات على كل المنتجات والفئات" if lang == 'ar' else "♻️ Re-Apply Auto Emojis to ALL Items"),
+            callback_data="admin_auto_emoji_overwrite"
+        )
+
         # Toggle and Reset buttons
         toggle_label = get_text('btn_admin_toggle_custom_emojis', lang, status=status_mode)
         builder.button(text=toggle_label, callback_data="admin_toggle_custom_emojis")
@@ -742,7 +764,7 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             builder.button(text=f"🚩 {l_label}", callback_data=f"admin_set_btn_emoji_lang_{l_code}")
             
         builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-        builder.adjust(1, 1, 1, 2, 2, 2, 2, 1, 2, 2, 2, 2, 1)
+        builder.adjust(1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 1, 2, 2, 2, 2, 1)
         return text, builder.as_markup()
     
     builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
@@ -2300,6 +2322,71 @@ async def cb_admin_toggle_custom_emojis(callback: CallbackQuery, lang='en'):
     await callback.answer(toast, show_alert=False)
     text, reply_markup = await get_admin_settings_content("admin_emoji_settings", lang)
     await callback.message.edit_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+
+@router.callback_query(F.data == "admin_toggle_auto_product_emojis")
+async def cb_admin_toggle_auto_product_emojis(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    current = await get_setting("auto_product_emojis_enabled", "0")
+    new_val = "0" if current == "1" else "1"
+    await set_setting("auto_product_emojis_enabled", new_val)
+
+    if new_val == "1":
+        await callback.answer("⏳ جاري التفعيل وتطبيق الإيموجيات تلقائياً..." if lang == 'ar' else "⏳ Enabling & applying verified emojis...")
+        from emoji_engine import auto_assign_all_emojis
+        res = await auto_assign_all_emojis(bot=callback.bot, overwrite=False)
+        summary = (
+            f"✅ *تم تفعيل الإيموجيات التلقائية للمنتجات والفئات!*\n\n"
+            f"📁 الفئات المحدّثة: `{res['categories_updated']}`\n"
+            f"🛍️ المنتجات المحدّثة: `{res['products_updated']}`\n"
+            f"🩺 معرّفات تالفة تم إصلاحها: `{res['invalid_fixed']}`\n"
+            f"✔️ معرّفات تم التحقق منها عبر تيليجرام: `{res['validated_count']}`\n\n"
+            f"✨ أي منتج أو فئة جديدة ستُضاف أو تُسحب من المزودين ستحصل على الإيموجي المناسب تلقائياً!"
+            if lang == 'ar' else
+            f"✅ *Auto Product & Category Emojis Enabled!*\n\n"
+            f"📁 Categories updated: `{res['categories_updated']}`\n"
+            f"🛍️ Products updated: `{res['products_updated']}`\n"
+            f"🩺 Invalid IDs repaired: `{res['invalid_fixed']}`\n"
+            f"✔️ Telegram-verified IDs: `{res['validated_count']}`"
+        )
+        await callback.message.answer(summary, parse_mode="Markdown")
+    else:
+        await callback.answer("🔴 تم إيقاف الإيموجيات التلقائية للمنتجات والفئات" if lang == 'ar' else "🔴 Auto product/category emojis disabled")
+
+    text, reply_markup = await get_admin_settings_content("admin_emoji_settings", lang)
+    try:
+        await callback.message.edit_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    except Exception:
+        pass
+
+
+@router.callback_query(F.data.in_(["admin_auto_emoji_fill", "admin_auto_emoji_overwrite"]))
+async def cb_admin_run_auto_emojis(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    overwrite = (callback.data == "admin_auto_emoji_overwrite")
+    await callback.answer("⏳ جاري التحقق والتطبيق عبر تيليجرام..." if lang == 'ar' else "⏳ Validating & applying via Telegram...")
+    from emoji_engine import auto_assign_all_emojis
+    res = await auto_assign_all_emojis(bot=callback.bot, overwrite=overwrite)
+    mode_ar = "إعادة توزيع شاملة لكل المنتجات والفئات" if overwrite else "تعبئة النواقص وإصلاح التالف فقط"
+    mode_en = "Re-applied to ALL categories & products" if overwrite else "Filled missing & fixed invalid only"
+    report = (
+        f"✅ *تم التنفيذ ({mode_ar})!*\n\n"
+        f"📁 الفئات المحدّثة: `{res['categories_updated']}`\n"
+        f"🛍️ المنتجات المحدّثة: `{res['products_updated']}`\n"
+        f"🩺 معرّفات تالفة تم إصلاحها: `{res['invalid_fixed']}`\n"
+        f"✔️ معرّفات تم التحقق منها مباشرة مع تيليجرام: `{res['validated_count']}`"
+        if lang == 'ar' else
+        f"✅ *Done ({mode_en})!*\n\n"
+        f"📁 Categories updated: `{res['categories_updated']}`\n"
+        f"🛍️ Products updated: `{res['products_updated']}`\n"
+        f"🩺 Invalid IDs repaired: `{res['invalid_fixed']}`\n"
+        f"✔️ Live-verified with Telegram: `{res['validated_count']}`"
+    )
+    await callback.message.answer(report, parse_mode="Markdown")
 
 @router.callback_query(F.data == "admin_reset_btn_emojis")
 async def cb_admin_reset_btn_emojis(callback: CallbackQuery, lang='en'):
