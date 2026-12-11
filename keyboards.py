@@ -1,11 +1,129 @@
+import unicodedata
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import ReplyKeyboardBuilder, InlineKeyboardBuilder
-from localization import get_text, strip_leading_emoji, SUPPORTED_LANGUAGES
+from localization import get_text, strip_leading_emoji, alpha_sort_key, SUPPORTED_LANGUAGES
 from emoji_engine import is_valid_custom_emoji_id
 try:
     import bot_config as config
 except ImportError:
     import config
+
+
+def _char_vis_width(ch: str) -> float:
+    """Estimates proportional mobile glyph width (Roboto/SF Pro) for Telegram inline button labels."""
+    if ch in "ilI|.,:;!'` ":
+        return 0.48
+    if ch in "tfrj()[]{}-/\\":
+        return 0.65
+    if ch in "mw":
+        return 1.45
+    if ch in "MW":
+        return 1.55
+    if ch in "GOQD":
+        return 1.25
+    if ch in "JLFT":
+        return 0.90
+    if 'A' <= ch <= 'Z':
+        return 1.15
+    if ch in '…•·':
+        return 1.05
+    o = ord(ch)
+    if 0x1F1E6 <= o <= 0x1F1FF:  # Regional indicator (half of a country flag emoji)
+        return 1.05
+    if o > 0x2000 and unicodedata.east_asian_width(ch) in ('W', 'F'):
+        return 2.0
+    if unicodedata.category(ch) in ('So', 'Sk') and o > 0x2000:
+        return 2.0
+    if unicodedata.category(ch) in ('Mn', 'Cf'):
+        return 0.0
+    return 0.98
+
+
+def _vis_width(text: str) -> float:
+    return sum(_char_vis_width(ch) for ch in text)
+
+
+def format_product_button_text(name: str, price: float, has_icon: bool = False) -> str:
+    """
+    Formats a shop product inline button label so the price is ALWAYS visible on mobile screens.
+    Short/medium names render verbatim as '<Name> - $<price>'; long names are cleanly truncated
+    at a word/bracket boundary with '…' before the price so Telegram never clips the price off.
+    """
+    clean = " ".join(str(name or "").split())
+    try:
+        price_val = float(price or 0.0)
+    except (TypeError, ValueError):
+        price_val = 0.0
+    price_tag = f" - ${price_val:.2f}"
+    # Calibrated against mobile Telegram buttons (clips near ~37.5 visual units with icon on 392dp;
+    # keep budget at 33.5 with icon / 36.0 without icon for safe headroom on compact 360dp phones).
+    budget = 33.5 if has_icon else 36.0
+    if _vis_width(clean + price_tag) <= budget:
+        return f"{clean}{price_tag}"
+
+    compact_tag = f"… - ${price_val:.2f}"
+    name_budget = max(8.0, budget - _vis_width(compact_tag))
+    acc = []
+    w = 0.0
+    for ch in clean:
+        cw = _char_vis_width(ch)
+        if w + cw > name_budget:
+            break
+        acc.append(ch)
+        w += cw
+
+    # Prevent splitting inside multi-codepoint emoji clusters (flags, ZWJ, variation selectors, skin tones)
+    if len(acc) < len(clean):
+        next_ch = clean[len(acc)]
+        if (
+            next_ch in ('\u200d', '\ufe0f', '\ufe0e')
+            or unicodedata.category(next_ch) == 'Mn'
+            or (0x1F3FB <= ord(next_ch) <= 0x1F3FF)
+        ):
+            while acc and (
+                acc[-1] in ('\u200d', '\ufe0f', '\ufe0e')
+                or unicodedata.category(acc[-1]) == 'Mn'
+            ):
+                acc.pop()
+            if acc:
+                acc.pop()
+        while acc and acc[-1] == '\u200d':
+            acc.pop()
+        # Avoid leaving an unpaired Regional Indicator (half flag)
+        ri_tail = 0
+        for ch in reversed(acc):
+            if 0x1F1E6 <= ord(ch) <= 0x1F1FF:
+                ri_tail += 1
+            else:
+                break
+        if ri_tail % 2 == 1:
+            acc.pop()
+
+    cut = "".join(acc)
+    # Snap cleanly to last word boundary when truncating mid-word without losing too much text
+    if len(acc) < len(clean) and not clean[len(acc):].startswith(" ") and " " in cut:
+        last_sp = cut.rfind(" ")
+        if last_sp >= int(len(cut) * 0.60):
+            cut = cut[:last_sp]
+
+    # Strip dangling unclosed parentheses/brackets at the truncated tail
+    for opener, closer in (("(", ")"), ("[", "]")):
+        if cut.count(opener) > cut.count(closer):
+            idx = cut.rfind(opener)
+            if idx >= int(len(cut) * 0.45):
+                cut = cut[:idx]
+
+    cut = cut.rstrip(" -([/|:,•·—–")
+    if not cut:
+        cut = "".join(acc).strip() or clean[:10]
+    return f"{cut}{compact_tag}"
+
+
+def _product_alpha_key(product, lang: str = 'en') -> str:
+    keys = product.keys() if hasattr(product, 'keys') else []
+    name_key = f'name_{lang}'
+    raw = (product[name_key] if name_key in keys and product[name_key] else product['name_en']) or ''
+    return alpha_sort_key(raw)
 
 
 def strip_keyboard_custom_emojis(markup):
@@ -123,23 +241,32 @@ def get_products_keyboard(products, stock_counts=None, lang='en', category_id=No
     builder = InlineKeyboardBuilder()
     if stock_counts is None:
         stock_counts = {}
-    for product in products:
-        # Show product name + price
+    # Always keep in-stock products on top (sorted A-Z) and out-of-stock products at the bottom (sorted A-Z)
+    ordered_products = sorted(
+        products,
+        key=lambda p: (
+            0 if (stock_counts.get(p['id'], 0) or 0) > 0 else 1,
+            _product_alpha_key(p, lang),
+        ),
+    )
+    for product in ordered_products:
+        # Show product name + price (smartly truncated if long so the price is never clipped)
         keys = product.keys() if hasattr(product, 'keys') else []
         name_key = f'name_{lang}'
-        name = product[name_key] if name_key in keys else product['name_en']
+        name = (product[name_key] if name_key in keys and product[name_key] else product['name_en']) or ''
         price = product['price']
         emoji_id = product['custom_emoji_id'] if 'custom_emoji_id' in product.keys() else None
+        has_icon = is_valid_custom_emoji_id(emoji_id)
         
         stock = stock_counts.get(product['id'], 0)
         style = "success" if stock > 0 else "danger"
         
         kwargs = {
-            "text": f"{name} - ${price:.2f}",
+            "text": format_product_button_text(name, price, has_icon=has_icon),
             "callback_data": f"prod_view_{product['id']}",
             "style": style
         }
-        if is_valid_custom_emoji_id(emoji_id):
+        if has_icon:
             kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
         
         builder.button(**kwargs)
@@ -167,23 +294,31 @@ def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, l
         else:
             builder.button(text=f"{c_emoji} {c_name}", callback_data=f"cat_view_{cat_dict['id']}", style="primary")
         
-    # 2. Standalone / Uncategorized products
-    for product in standalone_products:
+    # 2. Standalone / Uncategorized products (in-stock first A-Z, out-of-stock always at the bottom A-Z)
+    ordered_standalone = sorted(
+        standalone_products,
+        key=lambda p: (
+            0 if (stock_counts.get(p['id'], 0) or 0) > 0 else 1,
+            _product_alpha_key(p, lang),
+        ),
+    )
+    for product in ordered_standalone:
         keys = product.keys() if hasattr(product, 'keys') else []
         name_key = f'name_{lang}'
-        name = product[name_key] if name_key in keys else product['name_en']
+        name = (product[name_key] if name_key in keys and product[name_key] else product['name_en']) or ''
         price = product['price']
         emoji_id = product['custom_emoji_id'] if 'custom_emoji_id' in product.keys() else None
+        has_icon = is_valid_custom_emoji_id(emoji_id)
         
         stock = stock_counts.get(product['id'], 0)
         style = "success" if stock > 0 else "danger"
         
         kwargs = {
-            "text": f"{name} - ${price:.2f}",
+            "text": format_product_button_text(name, price, has_icon=has_icon),
             "callback_data": f"prod_view_{product['id']}",
             "style": style
         }
-        if is_valid_custom_emoji_id(emoji_id):
+        if has_icon:
             kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
             
         builder.button(**kwargs)

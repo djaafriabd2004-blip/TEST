@@ -873,9 +873,10 @@ async def build_available_products_messages(
         cat_map[cid] = f"{c_emoji} <b>{html.escape(c_name)}</b>"
         cat_order.append(cid)
 
-    # Organize lines grouped by category (if categories exist), else sorted neatly
+    # Organize lines grouped by category (if categories exist), sorted alphabetically
+    from localization import alpha_sort_key
     def _item_sort_key(it):
-        return (it["sort_order"], it["name"].casefold())
+        return alpha_sort_key(it["name"])
 
     def _format_item_line(it) -> str:
         safe_name = html.escape(it["name"])

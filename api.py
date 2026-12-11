@@ -164,6 +164,13 @@ async def get_products_api(request):
         p_dict["requiresEmailActivation"] = req_em
             
         result.append(p_dict)
+    from localization import alpha_sort_key
+    result.sort(
+        key=lambda item: (
+            0 if int(item.get("stock", 0) or 0) > 0 else 1,
+            alpha_sort_key(item.get("name_en") or item.get("name_ar") or item.get("name") or ""),
+        )
+    )
     return web.json_response({"ok": True, "success": True, "products": result})
 
 async def get_product_detail_api(request):

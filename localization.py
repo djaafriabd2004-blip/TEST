@@ -2032,12 +2032,21 @@ def get_text(key, lang='en', **kwargs):
 
 import re
 _LEADING_EMOJI_PATTERN = re.compile(r'^[^\w\s\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF\uAC00-\uD7AF\u0900-\u097F]+[\s\u200b]*')
+_LEADING_TAG_OR_SYMBOL_PATTERN = re.compile(r'^(?:\[[^\]]{1,12}\]|[^\w]|_)+', flags=re.UNICODE)
 
 def strip_leading_emoji(text: str) -> str:
     """Strips leading standard emojis and whitespace from text so custom emoji replaces it cleanly."""
     if not text:
         return ""
     return _LEADING_EMOJI_PATTERN.sub('', text).strip()
+
+def alpha_sort_key(text: str) -> str:
+    """Returns a normalized alphabetical sort key ignoring leading emojis, symbols, and short [TAG] prefixes."""
+    raw = str(text or "").strip()
+    stripped = _LEADING_TAG_OR_SYMBOL_PATTERN.sub('', raw).strip()
+    key = (stripped or strip_leading_emoji(raw) or raw).casefold()
+    # Normalize Arabic Alef variants so أ/إ/آ sort naturally with ا
+    return key.replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا')
 
 def get_button_variants(key: str) -> list[str]:
     """Return all language variants of a button text, both with and without leading emojis for seamless router matching."""
