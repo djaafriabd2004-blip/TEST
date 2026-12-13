@@ -1178,3 +1178,127 @@ async def get_bot_api_base_url() -> str:
         return f"https://{domain}"
     return domain
 
+
+# Live-verified Apple SF Symbols (animated adaptive icons) for the /start Welcome Card
+WELCOME_CUSTOM_EMOJIS = {
+    "store":    ("6030573613357209704", "🛍️"),  # SF#697 Shopping Bag
+    "sparkle":  ("6021425109678429764", "✨"),  # SF#454 Sparkles
+    "wave":     ("6023985511482268644", "👋"),  # SF#368 Waving Hand
+    "id_card":  ("6021625933759257863", "🪪"),  # SF#354 ID Card
+    "wallet":   ("6030443364178992166", "👛"),  # SF#699 Wallet
+    "orders":   ("6024106569430472546", "📦"),  # SF#214 3D Package Box
+    "refs":     ("6021690418398239007", "👥"),  # SF#340 People / Referrals
+    "invited":  ("6021678620123077295", "🤝"),  # SF#339 Person+ Invited By
+    "verified": ("6019175208240289774", "✅"),  # SF#80  Verified Checkmark Badge
+    "down":     ("5807557921843715576", "👇"),  # SF#767 Down Arrow
+}
+
+
+def _render_tg_emoji(emoji_id: str, fallback: str, enabled: bool) -> str:
+    if enabled and emoji_id:
+        try:
+            from emoji_engine import is_valid_custom_emoji_id
+            if is_valid_custom_emoji_id(emoji_id):
+                return f'<tg-emoji emoji-id="{str(emoji_id).strip()}">{fallback}</tg-emoji>'
+        except Exception:
+            pass
+    return fallback
+
+
+async def build_welcome_text(user_id: int, first_name: str, lang: str = "en", db_user=None) -> str:
+    """
+    Builds the unified, HTML-safe luxury /start welcome card with live-verified
+    SF Symbols custom emojis and real-time user/store stats.
+    """
+    from database import (
+        DEFAULT_WELCOME_EMOJI_ID,
+        get_user,
+        get_referral_count,
+        get_welcome_card_stats,
+        get_setting,
+    )
+
+    if db_user is None:
+        db_user = await get_user(user_id)
+
+    none_label = {
+        "ar": "لا يوجد",
+        "ru": "Нет",
+        "fr": "Aucun",
+        "zh": "无",
+        "hi": "कोई नहीं",
+        "ko": "없음",
+        "pt": "Nenhum",
+    }.get(lang, "None")
+
+    ref_by_name = none_label
+    if db_user and db_user["referred_by"]:
+        referrer_profile = await get_user(db_user["referred_by"])
+        if referrer_profile and referrer_profile["first_name"]:
+            ref_by_name = referrer_profile["first_name"]
+
+    ref_count = await get_referral_count(user_id)
+    stats = await get_welcome_card_stats(user_id)
+    balance = float(db_user["balance"]) if (db_user and db_user["balance"] is not None) else 0.0
+    store_name = (await get_setting("store_name", "Digital Store") or "Digital Store").strip()
+    custom_on = (await get_setting("custom_emojis_enabled", "1")) != "0"
+
+    welcome_emoji_id = await get_setting("welcome_emoji_id", DEFAULT_WELCOME_EMOJI_ID) if custom_on else ""
+    welcome_emoji = _render_tg_emoji(welcome_emoji_id or DEFAULT_WELCOME_EMOJI_ID, "🛍️", custom_on)
+
+    def _em(key: str) -> str:
+        eid, fb = WELCOME_CUSTOM_EMOJIS[key]
+        return _render_tg_emoji(eid, fb, custom_on)
+
+    e_store = _em("store")
+    e_verified = _em("verified")
+    total_prods = stats.get("total_products", 0)
+    total_sold = stats.get("total_sold", 0)
+
+    store_stats_block = ""
+    if total_prods > 0:
+        lbl_map = {
+            "ar": ("المنتجات", "المبيعات", "تسليم فوري 24/7"),
+            "ru": ("Товаров", "Продано", "Автодоставка 24/7"),
+            "fr": ("Produits", "Ventes", "Livraison 24/7"),
+            "zh": ("商品数", "已售", "24/7 自动发货"),
+            "hi": ("उत्पाद", "बिक्री", "24/7 ऑटो-डिलीवरी"),
+            "ko": ("상품 수", "판매 완료", "24/7 자동 배송"),
+            "pt": ("Produtos", "Vendas", "Entrega 24/7"),
+        }
+        p_lbl, s_lbl, i_lbl = lbl_map.get(lang, ("Products", "Sales", "Instant 24/7"))
+        if total_sold > 0:
+            store_stats_block = (
+                f"\n\n<blockquote>{e_store} <b>{p_lbl}:</b> <code>{total_prods}</code>"
+                f"  ·  {e_verified} <b>{s_lbl}:</b> <code>{total_sold:,}</code></blockquote>\n"
+            )
+        else:
+            store_stats_block = (
+                f"\n\n<blockquote>{e_store} <b>{p_lbl}:</b> <code>{total_prods}</code>"
+                f"  ·  {e_verified} <b>{i_lbl}</b></blockquote>\n"
+            )
+    else:
+        store_stats_block = "\n"
+
+    return get_text(
+        "welcome",
+        lang,
+        name=html.escape(str(first_name or "User")),
+        balance=balance,
+        referred_by=html.escape(str(ref_by_name)),
+        ref_count=ref_count,
+        user_orders=stats.get("user_orders", 0),
+        store_name=html.escape(store_name),
+        welcome_emoji=welcome_emoji,
+        e_sparkle=_em("sparkle"),
+        e_wave=_em("wave"),
+        e_id=_em("id_card"),
+        e_wallet=_em("wallet"),
+        e_orders=_em("orders"),
+        e_refs=_em("refs"),
+        e_invited=_em("invited"),
+        e_down=_em("down"),
+        store_stats_block=store_stats_block,
+        user_id=user_id,
+    )
+

@@ -14,7 +14,8 @@ from localization import SUPPORTED_LANGUAGES
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_WELCOME_EMOJI_ID = "5373265917092316632"
+DEFAULT_WELCOME_EMOJI_ID = "6030573613357209704"        # 🛍️ Shopping Bag (SfSymbols)
+_LEGACY_DEFAULT_WELCOME_EMOJI_ID = "5373265917092316632"  # Old Shopee bag logo
 
 # Unified Apple SF Symbols (adaptive animated white vector icons — crisp on blue/green/red buttons)
 # 100% live-verified via Telegram Bot API getCustomEmojiStickers
@@ -392,6 +393,10 @@ async def db_init():
 
         # Safely upgrade uncustomized legacy/broken default button & language emoji IDs
         # (never overwrites custom IDs explicitly configured by the admin)
+        await db.execute(
+            "UPDATE settings SET value = ? WHERE key = 'welcome_emoji_id' AND value = ?;",
+            (DEFAULT_WELCOME_EMOJI_ID, _LEGACY_DEFAULT_WELCOME_EMOJI_ID),
+        )
         for k, old_id in _LEGACY_DEFAULT_BUTTON_EMOJIS.items():
             new_id = DEFAULT_BUTTON_EMOJIS.get(k)
             if new_id:
@@ -572,6 +577,24 @@ async def get_referral_count(user_id):
         async with db.execute("SELECT COUNT(*) FROM users WHERE referred_by = ?;", (user_id,)) as cursor:
             row = await cursor.fetchone()
             return row[0] if row else 0
+
+async def get_welcome_card_stats(user_id: int) -> dict:
+    """Fast single-connection stats for the /start welcome card."""
+    stats = {"user_orders": 0, "total_products": 0, "total_sold": 0}
+    try:
+        async with aiosqlite.connect(DB_NAME) as db:
+            async with db.execute("SELECT COUNT(*) FROM orders WHERE user_id = ?;", (user_id,)) as cur:
+                r = await cur.fetchone()
+                stats["user_orders"] = int(r[0] or 0) if r else 0
+            async with db.execute("SELECT COUNT(*) FROM products;") as cur:
+                r = await cur.fetchone()
+                stats["total_products"] = int(r[0] or 0) if r else 0
+            async with db.execute("SELECT COUNT(*) FROM orders;") as cur:
+                r = await cur.fetchone()
+                stats["total_sold"] = int(r[0] or 0) if r else 0
+    except Exception as e:
+        logger.debug(f"get_welcome_card_stats warning: {e}")
+    return stats
 
 async def update_user_lang(user_id, lang):
     if lang not in SUPPORTED_LANGUAGES:

@@ -833,33 +833,8 @@ async def msg_admin_back_to_user_menu(message: Message):
     user_id = message.from_user.id
     db_user = await get_user(user_id)
     lang = db_user['language'] if db_user else 'en'
-    
-    ref_by_name = "None"
-    if db_user and db_user['referred_by']:
-        referrer_profile = await get_user(db_user['referred_by'])
-        if referrer_profile:
-            ref_by_name = referrer_profile['first_name']
-            
-    ref_count = await get_referral_count(user_id)
-    balance = db_user['balance'] if db_user else 0.0
-    
-    store_name = await get_setting('store_name', 'Digital Store')
-    welcome_emoji_id = await get_setting('welcome_emoji_id', '')
-    if welcome_emoji_id:
-        welcome_emoji = f'<tg-emoji emoji-id="{welcome_emoji_id}">🔷</tg-emoji>'
-    else:
-        welcome_emoji = '🔷'
-    welcome_text = get_text(
-        'welcome', 
-        lang, 
-        name=message.from_user.first_name, 
-        balance=balance, 
-        referred_by=ref_by_name, 
-        ref_count=ref_count,
-        store_name=store_name,
-        welcome_emoji=welcome_emoji,
-        user_id=user_id
-    )
+    from utils import build_welcome_text
+    welcome_text = await build_welcome_text(user_id, message.from_user.first_name, lang, db_user=db_user)
     
     button_emojis = await get_button_emojis()
     gw_enabled = (await get_setting('global_web_enabled', '1')) == '1'
