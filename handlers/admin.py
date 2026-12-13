@@ -4172,6 +4172,7 @@ async def fetch_provider_store_name(base_url, api_key):
     is_digitalcore = "digitalcore" in raw_lower or "/api/user" in raw_lower
     is_warzoneshop = "warzoneshop" in raw_lower
     is_aitoolify = "aitoolifystudio" in raw_lower or "/api/reseller/v1" in raw_lower
+    is_kitkart = "kitkart" in raw_lower or "/api/v1/shop" in raw_lower or "/api/shop" in raw_lower
 
     def _fallback_domain() -> str:
         try:
@@ -4269,6 +4270,27 @@ async def fetch_provider_store_name(base_url, api_key):
                                 bal_val = float(data["balance"])
                                 curr = str(data.get("currency") or "USD").upper()
                                 return f"{prefix} (${bal_val:.2f} {curr})"
+                            except (ValueError, TypeError):
+                                pass
+        except Exception:
+            pass
+        return f"{prefix} API"
+
+    if is_kitkart:
+        prefix = "KitKart" if "kitkart" in base_url.lower() else _fallback_domain()
+        try:
+            async with aiohttp.ClientSession() as session:
+                bal_url = f"{base_url}/api/v1/shop/balance"
+                async with session.get(bal_url, headers={"X-API-Key": api_key, "Accept": "application/json"}, timeout=aiohttp.ClientTimeout(total=6, connect=3)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict) and data.get("balance") is not None:
+                            try:
+                                bal_val = float(data["balance"])
+                                cust_id = str(data.get("customerId") or "").strip()
+                                if cust_id:
+                                    return f"{prefix} ({cust_id} - ${bal_val:.2f})"
+                                return f"{prefix} (${bal_val:.2f})"
                             except (ValueError, TypeError):
                                 pass
         except Exception:

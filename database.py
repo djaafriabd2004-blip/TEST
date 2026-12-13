@@ -732,6 +732,8 @@ def _infer_adapter_hint_from_raw_url(raw_url: str) -> Optional[str]:
         return "canboso"
     if "/api/user" in low and "digitalcore" not in low:
         return "digitalcore"
+    if ("/api/v1/shop" in low or "/api/shop" in low) and "kitkart" not in low:
+        return "kitkart"
     if ("/api/reseller" in low or "/reseller" in low) and "ventebot" not in low and "ventetelegrambot" not in low and "aitoolifystudio" not in low:
         return "ventebot"
     return None

@@ -33,6 +33,10 @@ def normalize_provider_url(url: str) -> str:
         
     suffixes = [
         '/api/v2/telegram-buyer/products', '/api/v2/telegram-buyer',
+        '/api/v1/shop/products', '/api/v1/shop/orders', '/api/v1/shop/quote',
+        '/api/v1/shop/balance', '/api/v1/shop',
+        '/api/shop/products', '/api/shop/orders', '/api/shop/quote',
+        '/api/shop/balance', '/api/shop',
         '/api/reseller/v1/products', '/api/reseller/v1/order', '/api/reseller/v1/orders',
         '/api/reseller/v1/balance', '/api/reseller/v1',
         '/api/user/products', '/api/user/product', '/api/user/me', '/api/user/buy', '/api/user',

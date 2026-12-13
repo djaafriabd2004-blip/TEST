@@ -4,6 +4,7 @@ import aiohttp
 import uuid
 import time
 import json
+from urllib.parse import quote as url_quote
 from typing import List, Dict, Any, Optional, Tuple
 
 from utils import (
@@ -3286,7 +3287,7 @@ class CanbosoProviderAdapter(BaseProviderAdapter):
 def _match_tier_unit_price(tiers: Any, quantity: int = 1) -> Optional[float]:
     """
     Resolve unit price for `quantity` from a provider's wholesale tier list.
-    Supports snake_case (min_qty/max_qty/unit_price) and camelCase (minQty/maxQty/price).
+    Supports snake_case (min_qty/max_qty/unit_price) and camelCase (minQty/minQuantity/maxQty/maxQuantity/unitPrice/price).
     """
     if not isinstance(tiers, list) or not tiers:
         return None
@@ -3297,19 +3298,28 @@ def _match_tier_unit_price(tiers: Any, quantity: int = 1) -> Optional[float]:
         if not isinstance(tier, dict):
             continue
         try:
-            raw_min = tier.get("min_qty") if "min_qty" in tier else tier.get("minQty")
+            raw_min = (
+                tier.get("min_qty") if "min_qty" in tier else
+                (tier.get("minQty") if "minQty" in tier else tier.get("minQuantity"))
+            )
             min_q = int(raw_min or 0)
-            raw_max = tier.get("max_qty") if "max_qty" in tier else tier.get("maxQty")
+            raw_max = (
+                tier.get("max_qty") if "max_qty" in tier else
+                (tier.get("maxQty") if "maxQty" in tier else tier.get("maxQuantity"))
+            )
             max_q = int(raw_max) if raw_max is not None else None
-            raw_p = tier.get("unit_price") if "unit_price" in tier else tier.get("price")
+            raw_p = (
+                tier.get("unit_price") if "unit_price" in tier else
+                (tier.get("unitPrice") if "unitPrice" in tier else tier.get("price"))
+            )
             t_price = float(raw_p or 0.0)
         except (TypeError, ValueError):
             continue
         if t_price <= 0:
             continue
-        if min_q <= qty and (max_q is None or qty <= max_q):
+        if max_q is not None and min_q <= qty <= max_q:
             return t_price
-        if min_q <= qty and min_q >= best_fallback_min:
+        if min_q <= qty and (max_q is None or qty <= max_q) and min_q >= best_fallback_min:
             best_fallback_min = min_q
             best_fallback_price = t_price
     return best_fallback_price
@@ -4031,6 +4041,576 @@ class WarzoneShopProviderAdapter(BaseProviderAdapter):
 
 
 # -------------------------------------------------------------------------
+# 12. KitKart / Shop API v1 Adapter (https://shop.kitkart.pro/docs)
+# -------------------------------------------------------------------------
+_KITKART_CATALOG_CACHE: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
+_KITKART_CATALOG_LOCKS: Dict[str, asyncio.Lock] = {}
+_KITKART_RATE_UNTIL: Dict[str, float] = {}
+_KITKART_CACHE_TTL = 25.0  # 25s TTL (well under 120 req/min read quota)
+
+
+class KitKartProviderAdapter(BaseProviderAdapter):
+    """
+    KitKart / Shop API v1 Adapter (OpenAPI 3.1).
+    Docs: https://shop.kitkart.pro/docs | Spec: https://shop.kitkart.pro/openapi.json
+
+    Exact API Specification:
+      - Auth header:    X-API-Key: <ak_...>  (also supports Authorization: Bearer <key>)
+      - Balance:        GET  /api/v1/shop/balance               -> {"balance": float, "customerId": "#CX-..."}
+      - Catalog:        GET  /api/v1/shop/products?limit=100&offset=0
+                        -> {"products": [...], "total": int, "offset": int, "limit": int|null, "hasMore": bool}
+      - Single Product: GET  /api/v1/shop/products/{encodedId}  -> {"product": {...}}  (# MUST be %23)
+      - Live Quote:     POST /api/v1/shop/quote                 -> {"unitPrice": float, "available": int, ...}
+      - Create Order:   POST /api/v1/shop/orders  (header: Idempotency-Key: <uuid>)
+                        body: {"productId": "#PR-...", "quantity": 1}
+                        -> 200 completed | 202 pending (poll GET /orders/{encodedOrderId})
+                        -> 409 order_processing (retry same Idempotency-Key) | supplier_refunded | terms_not_accepted
+      - Order Detail:   GET  /api/v1/shop/orders/{encodedOrderId} -> {"order": {...}} (# MUST be %23)
+      - Rate limits:    120 read req/min, 20 order req/min (429 returns Retry-After)
+    """
+
+    def __init__(self, base_url: str, api_key: str, field_mapping: Optional[Any] = None):
+        super().__init__(base_url, api_key, field_mapping=field_mapping)
+        self.provider_type = "kitkart"
+        self.api_v1_url = f"{self.base_url}/api/v1/shop"
+
+    def get_headers(self, idempotency_key: Optional[str] = None) -> Dict[str, str]:
+        headers = {
+            "X-API-Key": self.api_key,
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        }
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        return headers
+
+    def _handle_rate_limit(self, cache_key: str, resp: aiohttp.ClientResponse) -> float:
+        retry_after = 5.0
+        try:
+            ra_hdr = resp.headers.get("Retry-After")
+            if ra_hdr:
+                retry_after = max(1.0, min(float(ra_hdr), 120.0))
+        except (ValueError, TypeError):
+            retry_after = 5.0
+        _KITKART_RATE_UNTIL[cache_key] = time.time() + retry_after
+        logger.warning(f"KitKart rate limited (429). Cooling down for {retry_after:.1f}s.")
+        return retry_after
+
+    async def _parse_error_payload(self, resp: aiohttp.ClientResponse) -> Tuple[str, str, Dict[str, Any]]:
+        err_code = ""
+        err_msg = f"HTTP {resp.status}"
+        payload: Dict[str, Any] = {}
+        try:
+            data = await resp.json(content_type=None)
+            if isinstance(data, dict):
+                payload = data
+                err_code = str(data.get("error") or "").strip()
+                msg = str(data.get("message") or "").strip()
+                if err_code and msg:
+                    err_msg = f"{err_code}: {msg}"
+                elif msg:
+                    err_msg = msg
+                elif err_code:
+                    err_msg = err_code
+                if data.get("available") is not None:
+                    err_msg += f" (available: {data.get('available')})"
+        except Exception:
+            try:
+                txt = (await resp.text())[:200].strip()
+                if txt:
+                    err_msg = txt
+            except Exception:
+                pass
+        req_id = resp.headers.get("X-Request-ID")
+        if req_id:
+            err_msg += f" [req:{req_id}]"
+        return err_code, err_msg, payload
+
+    def _standardize_kitkart_product(self, p: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if not isinstance(p, dict):
+            return None
+        custom_id_field = (self.field_mapping.get("id_field") or "").strip() or None
+        custom_price_field = (self.field_mapping.get("price_field") or "").strip() or None
+        custom_stock_field = (self.field_mapping.get("stock_field") or "").strip() or None
+
+        raw_id = (
+            p.get(custom_id_field)
+            if (custom_id_field and p.get(custom_id_field) is not None)
+            else (p.get("productId") or p.get("id"))
+        )
+        if raw_id is None or not str(raw_id).strip():
+            return None
+        pid_str = str(raw_id).strip()
+
+        name = str(p.get("name") or f"Product {pid_str}").strip()
+        desc = str(p.get("description") or "").strip()
+        try:
+            warranty_days = int(p.get("warrantyDays") or 0)
+        except (TypeError, ValueError):
+            warranty_days = 0
+        if warranty_days > 0 and "warrant" not in desc.lower():
+            desc = f"{desc}\n🛡️ Warranty: {warranty_days} days".strip()
+
+        if custom_price_field and p.get(custom_price_field) is not None:
+            price_val = extract_price_from_dict(p, custom_field=custom_price_field)
+        else:
+            price_val = extract_price_from_dict(p)
+        price_usd = float(price_val) if (price_val is not None and price_val > 0) else 0.0
+
+        extracted_s = extract_stock_from_dict(p, allow_boolean=False, custom_field=custom_stock_field)
+        stock_val = max(0, int(extracted_s or 0))
+        tiers = p.get("priceTiers") if isinstance(p.get("priceTiers"), list) else None
+
+        return {
+            "id": pid_str,
+            "productId": pid_str,
+            "globalProductId": p.get("globalProductId"),
+            "name": name,
+            "name_ar": name,
+            "name_en": name,
+            "name_ru": name,
+            "description": desc,
+            "description_ar": desc,
+            "description_en": desc,
+            "description_ru": desc,
+            "price": price_usd,
+            "stock": stock_val,
+            "category": p.get("category"),
+            "warrantyDays": warranty_days,
+            "price_tiers": tiers,
+            "priceTiers": tiers,
+            "requires_email": False,
+            "requiresEmailActivation": False,
+        }
+
+    def _standardize_kitkart_catalog(self, raw_products: List[Any]) -> List[Dict[str, Any]]:
+        formatted: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for raw_p in raw_products:
+            item = self._standardize_kitkart_product(raw_p)
+            if item and item["id"] not in seen_ids:
+                seen_ids.add(item["id"])
+                formatted.append(item)
+        return formatted
+
+    async def fetch_catalog(self, session: Optional[aiohttp.ClientSession] = None, force_refresh: bool = False) -> Optional[List[Dict[str, Any]]]:
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        now_ts = time.time()
+
+        if now_ts < _KITKART_RATE_UNTIL.get(cache_key, 0):
+            if cache_key in _KITKART_CATALOG_CACHE:
+                return _KITKART_CATALOG_CACHE[cache_key][0]
+            return None
+
+        if not force_refresh and cache_key in _KITKART_CATALOG_CACHE:
+            cached_list, cached_time = _KITKART_CATALOG_CACHE[cache_key]
+            if (now_ts - cached_time) < _KITKART_CACHE_TTL and cached_list is not None:
+                return cached_list
+
+        lock = _KITKART_CATALOG_LOCKS.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            now_ts = time.time()
+            if now_ts < _KITKART_RATE_UNTIL.get(cache_key, 0):
+                if cache_key in _KITKART_CATALOG_CACHE:
+                    return _KITKART_CATALOG_CACHE[cache_key][0]
+                return None
+
+            if not force_refresh and cache_key in _KITKART_CATALOG_CACHE:
+                cached_list, cached_time = _KITKART_CATALOG_CACHE[cache_key]
+                if (now_ts - cached_time) < _KITKART_CACHE_TTL and cached_list is not None:
+                    return cached_list
+
+            async def _req(s: aiohttp.ClientSession):
+                all_raw: List[Any] = []
+                offset = 0
+                page_size = 100
+                try:
+                    for _ in range(20):  # Up to 2,000 products safely
+                        url = f"{self.api_v1_url}/products?limit={page_size}&offset={offset}"
+                        async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=15, connect=6)) as resp:
+                            if resp.status == 200:
+                                data = await resp.json(content_type=None)
+                                if isinstance(data, dict):
+                                    page_items = data.get("products") if isinstance(data.get("products"), list) else extract_products_list_from_json(data)
+                                    has_more = bool(data.get("hasMore"))
+                                else:
+                                    page_items = extract_products_list_from_json(data)
+                                    has_more = False
+
+                                if page_items:
+                                    all_raw.extend(page_items)
+                                if not has_more or not page_items or len(page_items) < page_size:
+                                    break
+                                offset += len(page_items)
+                            elif resp.status == 429:
+                                self._handle_rate_limit(cache_key, resp)
+                                if all_raw:
+                                    break
+                                if cache_key in _KITKART_CATALOG_CACHE:
+                                    return _KITKART_CATALOG_CACHE[cache_key][0]
+                                return None
+                            elif resp.status in (401, 403):
+                                logger.warning(f"KitKart auth/access failed ({resp.status}) on {url}")
+                                return None
+                            else:
+                                logger.warning(f"KitKart catalog {url} returned HTTP {resp.status}")
+                                if all_raw:
+                                    break
+                                if cache_key in _KITKART_CATALOG_CACHE:
+                                    return _KITKART_CATALOG_CACHE[cache_key][0]
+                                return None
+
+                    standardized = self._standardize_kitkart_catalog(all_raw)
+                    _KITKART_CATALOG_CACHE[cache_key] = (standardized, time.time())
+                    return standardized
+                except Exception as e:
+                    logger.warning(f"KitKart catalog fetch error: {e}")
+                    if cache_key in _KITKART_CATALOG_CACHE:
+                        return _KITKART_CATALOG_CACHE[cache_key][0]
+                    return None
+
+            if session:
+                return await _req(session)
+            else:
+                async with aiohttp.ClientSession() as s:
+                    return await _req(s)
+
+    async def _fetch_single_product(self, prov_pid: str, s: aiohttp.ClientSession) -> Optional[Dict[str, Any]]:
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        if time.time() < _KITKART_RATE_UNTIL.get(cache_key, 0):
+            return None
+        encoded_id = url_quote(prov_pid, safe="")
+        url = f"{self.api_v1_url}/products/{encoded_id}"
+        try:
+            async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict):
+                        prod_obj = data.get("product") if isinstance(data.get("product"), dict) else data
+                        return self._standardize_kitkart_product(prod_obj)
+                elif resp.status == 429:
+                    self._handle_rate_limit(cache_key, resp)
+        except Exception as e:
+            logger.debug(f"KitKart single product fetch failed for {prov_pid}: {e}")
+        return None
+
+    async def fetch_quote(self, provider_product_id: Any, quantity: int = 1, session: Optional[aiohttp.ClientSession] = None) -> Optional[Dict[str, Any]]:
+        prov_pid = str(provider_product_id).strip()
+        qty = max(1, int(quantity or 1))
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        if time.time() < _KITKART_RATE_UNTIL.get(cache_key, 0):
+            return None
+
+        url = f"{self.api_v1_url}/quote"
+        payload = {"productId": prov_pid, "quantity": qty}
+
+        async def _req(s: aiohttp.ClientSession):
+            try:
+                async with s.post(url, headers=self.get_headers(), json=payload, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            return data
+                    elif resp.status == 429:
+                        self._handle_rate_limit(cache_key, resp)
+            except Exception as e:
+                logger.debug(f"KitKart quote failed for {prov_pid} x{qty}: {e}")
+            return None
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+    async def fetch_stock(self, provider_product_id: Any, session: Optional[aiohttp.ClientSession] = None) -> Optional[int]:
+        prov_pid = str(provider_product_id).strip()
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        now_ts = time.time()
+
+        if cache_key in _KITKART_CATALOG_CACHE and (now_ts - _KITKART_CATALOG_CACHE[cache_key][1]) < 15.0:
+            for p in (_KITKART_CATALOG_CACHE[cache_key][0] or []):
+                if matches_product_id(p, prov_pid):
+                    return int(p.get("stock", 0))
+
+        async def _req(s: aiohttp.ClientSession):
+            single = await self._fetch_single_product(prov_pid, s)
+            if single is not None:
+                return int(single.get("stock", 0))
+            catalog = await self.fetch_catalog(session=s)
+            if catalog:
+                for p in catalog:
+                    if matches_product_id(p, prov_pid):
+                        return int(p.get("stock", 0))
+            return None
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+    async def fetch_live_product_price(self, provider_product_id: Any, quantity: int = 1, session: Optional[aiohttp.ClientSession] = None) -> Optional[float]:
+        """
+        Uses POST /api/v1/shop/quote to obtain the buyer's exact live tier + loyalty unitPrice in USD,
+        falling back to GET /api/v1/shop/products/{%23id} and cached catalog + priceTiers.
+        """
+        prov_pid = str(provider_product_id).strip()
+        qty = max(1, int(quantity or 1))
+        custom_price_field = (self.field_mapping.get("price_field") or "").strip() or None
+
+        async def _req(s: aiohttp.ClientSession):
+            if not custom_price_field:
+                quote_data = await self.fetch_quote(prov_pid, quantity=qty, session=s)
+                if isinstance(quote_data, dict):
+                    u_price = quote_data.get("unitPrice")
+                    if u_price is not None:
+                        try:
+                            val = float(u_price)
+                            if val > 0:
+                                return val
+                        except (TypeError, ValueError):
+                            pass
+
+            single = await self._fetch_single_product(prov_pid, s)
+            if single is not None:
+                tier_p = _match_tier_unit_price(single.get("price_tiers"), quantity=qty)
+                if tier_p is not None and tier_p > 0:
+                    return float(tier_p)
+                base_p = float(single.get("price") or 0.0)
+                if base_p > 0:
+                    return base_p
+
+            catalog = await self.fetch_catalog(session=s)
+            if catalog:
+                for p in catalog:
+                    if matches_product_id(p, prov_pid):
+                        tier_p = _match_tier_unit_price(p.get("price_tiers"), quantity=qty)
+                        if tier_p is not None and tier_p > 0:
+                            return float(tier_p)
+                        base_p = float(p.get("price") or 0.0)
+                        return base_p if base_p > 0 else None
+            return None
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+    async def fetch_balance(self, session: Optional[aiohttp.ClientSession] = None) -> Optional[Dict[str, Any]]:
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        if time.time() < _KITKART_RATE_UNTIL.get(cache_key, 0):
+            return None
+        url = f"{self.api_v1_url}/balance"
+
+        async def _req(s: aiohttp.ClientSession):
+            try:
+                async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=10, connect=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            return data
+                    elif resp.status == 429:
+                        self._handle_rate_limit(cache_key, resp)
+            except Exception as e:
+                logger.debug(f"KitKart balance fetch failed: {e}")
+            return None
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+    @staticmethod
+    def _format_delivered_accounts(accounts: Any, instructions: Optional[str] = None) -> List[str]:
+        cleaned: List[str] = []
+        if isinstance(accounts, list):
+            for acc in accounts:
+                s_acc = str(acc).strip()
+                if s_acc:
+                    cleaned.append(s_acc)
+        elif isinstance(accounts, str) and accounts.strip():
+            cleaned = [ln.strip() for ln in accounts.splitlines() if ln.strip()]
+
+        instr = str(instructions or "").strip()
+        if cleaned and instr:
+            cleaned[-1] = f"{cleaned[-1]}\n\nℹ️ {instr}"
+        return cleaned
+
+    async def _poll_order_until_final(self, s: aiohttp.ClientSession, order_id: str, max_wait_s: float = 45.0) -> List[str]:
+        """
+        Polls GET /api/v1/shop/orders/{%23orderId} when POST /orders returns HTTP 202 (pending).
+        Never creates a duplicate purchase.
+        """
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+        encoded_oid = url_quote(order_id, safe="")
+        url = f"{self.api_v1_url}/orders/{encoded_oid}"
+        deadline = time.time() + max_wait_s
+        delays = [2.0, 2.5, 3.0, 3.5, 4.0]
+        step = 0
+
+        while time.time() < deadline:
+            wait_s = delays[min(step, len(delays) - 1)]
+            step += 1
+            await asyncio.sleep(min(wait_s, max(0.5, deadline - time.time())))
+            try:
+                async with s.get(url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=12, connect=5)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        order_obj = data.get("order") if (isinstance(data, dict) and isinstance(data.get("order"), dict)) else (data if isinstance(data, dict) else {})
+                        status = str(order_obj.get("status") or "").lower().strip()
+                        if status in ("completed", "delivered"):
+                            items = self._format_delivered_accounts(order_obj.get("accounts"), order_obj.get("instructions"))
+                            if items:
+                                return items
+                            return [f"Order {order_id} Completed"]
+                        elif status in ("cancelled", "refunded"):
+                            raise Exception(f"Provider supplier failed and order {order_id} was {status}")
+                        # Still pending — continue polling
+                    elif resp.status == 429:
+                        ra = self._handle_rate_limit(cache_key, resp)
+                        if time.time() + ra < deadline:
+                            await asyncio.sleep(min(ra, 8.0))
+                    elif resp.status in (401, 403, 404):
+                        _, err_msg, _ = await self._parse_error_payload(resp)
+                        raise Exception(f"Provider order status check failed for {order_id}: {err_msg}")
+            except Exception as e:
+                if "Provider supplier failed" in str(e) or "order status check failed" in str(e):
+                    raise
+                logger.warning(f"KitKart poll warning for {order_id}: {e}")
+
+        raise Exception(
+            f"Provider order {order_id} is still pending supplier fulfillment. "
+            f"Do not retry automatically; verify order {order_id} in KitKart."
+        )
+
+    async def execute_order(
+        self,
+        provider_product_id: Any,
+        quantity: int,
+        expected_price: Optional[float] = None,
+        client_order_ref: Optional[str] = None,
+        session: Optional[aiohttp.ClientSession] = None,
+        customer_email: Optional[Any] = None
+    ) -> List[str]:
+        """
+        Executes order via POST /api/v1/shop/orders with Idempotency-Key header.
+        Handles HTTP 200 (completed), HTTP 202 (pending -> poll GET /orders/{%23id}),
+        HTTP 409 (order_processing retry with same key / supplier_refunded / terms_not_accepted),
+        and safe idempotent retry on network timeout or HTTP 500.
+        """
+        prov_pid = str(provider_product_id).strip()
+        qty = max(1, int(quantity))
+        cache_key = f"{self.api_v1_url}:{self.api_key}"
+
+        pid_field = (self.field_mapping.get("buy_pid_field") or "").strip() or "productId"
+        qty_field = (self.field_mapping.get("buy_qty_field") or "").strip() or "quantity"
+        payload: Dict[str, Any] = {pid_field: prov_pid, qty_field: qty}
+
+        default_ep = f"{self.api_v1_url}/orders"
+        ep = self._get_custom_buy_endpoints([default_ep])[0]
+
+        # Build a valid 8-128 printable ASCII Idempotency-Key reused across retries
+        raw_ref = str(client_order_ref or "").strip()
+        safe_ref = "".join(ch for ch in raw_ref if 33 <= ord(ch) <= 126)[:128]
+        idem_key = safe_ref if len(safe_ref) >= 8 else f"kk-{uuid.uuid4()}"
+
+        def _raise_mapped_error(status: int, err_code: str, err_msg: str):
+            code_l = (err_code or "").lower()
+            msg_l = (err_msg or "").lower()
+            if code_l == "insufficient_stock" or "out of stock" in msg_l or "insufficient_stock" in msg_l:
+                raise Exception(f"Out of stock ({err_msg})")
+            if code_l == "insufficient_balance" or "insufficient_balance" in msg_l or "balance" in msg_l or "credit" in msg_l:
+                raise Exception(f"Provider balance insufficient: {err_msg}")
+            if code_l == "terms_not_accepted":
+                raise Exception(f"Provider requires accepting Terms in KitKart bot first ({err_msg})")
+            if code_l == "supplier_refunded":
+                raise Exception(f"Provider supplier failed and refunded wallet ({err_msg})")
+            if status in (401, 403) or code_l in ("missing_api_key", "invalid_api_key", "plan_required", "customer_blocked"):
+                raise Exception(f"Provider authentication/access error ({err_msg})")
+            raise Exception(f"Provider error: {err_msg}")
+
+        async def _req(s: aiohttp.ClientSession) -> List[str]:
+            headers = self.get_headers(idempotency_key=idem_key)
+            for attempt in range(3):
+                try:
+                    logger.info(f"Executing KitKart order on {ep} (idem={idem_key}, attempt={attempt + 1}) with payload: {payload}")
+                    async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=45, connect=10)) as resp:
+                        if resp.status in (200, 201, 202):
+                            data = await resp.json(content_type=None)
+                            if not isinstance(data, dict):
+                                raise Exception("Provider returned unexpected order response")
+
+                            order_obj = data.get("order") if isinstance(data.get("order"), dict) else data
+                            status_str = str(order_obj.get("status") or "").lower().strip()
+                            order_id = str(order_obj.get("orderId") or data.get("orderId") or "").strip()
+
+                            if resp.status == 202 or status_str == "pending":
+                                if not order_id:
+                                    raise Exception("Provider returned pending status without orderId")
+                                logger.info(f"KitKart order {order_id} is pending (HTTP {resp.status}); polling until final...")
+                                return await self._poll_order_until_final(s, order_id)
+
+                            if status_str in ("cancelled", "refunded"):
+                                raise Exception(f"Provider order {order_id or ''} was {status_str}")
+
+                            items = self._format_delivered_accounts(
+                                order_obj.get("accounts"),
+                                order_obj.get("instructions"),
+                            )
+                            if items:
+                                return items
+
+                            if order_id:
+                                return await self._poll_order_until_final(s, order_id, max_wait_s=15.0)
+                            raise Exception("Provider returned empty delivery data")
+
+                        err_code, err_msg, err_data = await self._parse_error_payload(resp)
+                        logger.warning(f"KitKart order on {ep} returned HTTP {resp.status} ({err_code}): {err_msg}")
+
+                        if resp.status == 409 and err_code == "order_processing" and attempt < 2:
+                            retry_after = 2.0
+                            try:
+                                if resp.headers.get("Retry-After"):
+                                    retry_after = max(1.0, min(float(resp.headers["Retry-After"]), 8.0))
+                            except (ValueError, TypeError):
+                                pass
+                            logger.info(f"KitKart order still processing (409); retrying in {retry_after:.1f}s with same Idempotency-Key...")
+                            await asyncio.sleep(retry_after)
+                            continue
+
+                        if resp.status == 429:
+                            retry_after = self._handle_rate_limit(cache_key, resp)
+                            if attempt == 0 and retry_after <= 5.0:
+                                await asyncio.sleep(retry_after)
+                                continue
+                            raise Exception(f"KitKart rate limit exceeded (retry after {retry_after:.0f}s): {err_msg}")
+
+                        if resp.status >= 500 and attempt == 0:
+                            logger.warning(f"KitKart returned HTTP {resp.status}; retrying once with same Idempotency-Key...")
+                            await asyncio.sleep(1.5)
+                            continue
+
+                        _raise_mapped_error(resp.status, err_code, err_msg)
+                except (aiohttp.ClientConnectorError, aiohttp.ServerTimeoutError, asyncio.TimeoutError) as net_err:
+                    if attempt == 0:
+                        logger.warning(f"KitKart network/timeout error on {ep}, retrying safely with same Idempotency-Key ({idem_key}): {net_err}")
+                        await asyncio.sleep(1.5)
+                        continue
+                    raise Exception(f"Provider connection/timeout error: {net_err}")
+
+            raise Exception("Provider error: Unable to complete KitKart order")
+
+        if session:
+            return await _req(session)
+        else:
+            async with aiohttp.ClientSession() as s:
+                return await _req(s)
+
+
+# -------------------------------------------------------------------------
 # Provider Factory Function
 # -------------------------------------------------------------------------
 def get_provider_adapter(base_url: str, api_key: str, field_mapping: Optional[Any] = None) -> BaseProviderAdapter:
@@ -4060,6 +4640,8 @@ def get_provider_adapter(base_url: str, api_key: str, field_mapping: Optional[An
         return VenteBotProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     elif adapter_hint == "warzoneshop":
         return WarzoneShopProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif adapter_hint in ("kitkart", "shop_api_v1"):
+        return KitKartProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     elif adapter_hint == "roboticvn":
         return RoboticvnProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     
@@ -4083,6 +4665,8 @@ def get_provider_adapter(base_url: str, api_key: str, field_mapping: Optional[An
         return DigitalCoreProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     elif "warzoneshop" in clean_url:
         return WarzoneShopProviderAdapter(base_url, api_key, field_mapping=field_mapping)
+    elif "kitkart" in clean_url or "/api/v1/shop" in clean_url or "/api/shop" in clean_url:
+        return KitKartProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     elif "roboticvn" in clean_url:
         return RoboticvnProviderAdapter(base_url, api_key, field_mapping=field_mapping)
     else:
