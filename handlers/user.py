@@ -94,6 +94,53 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, db_user=
         parse_mode="HTML"
     )
 
+    # Handle Inline Mode deep-links: /start p_<product_id> or /start p_<product_id>_r_<ref_code> or /start inline_open
+    start_arg = (command.args or "").strip() if command else ""
+    if start_arg.startswith("p_"):
+        raw_pid = start_arg[2:].split("_r_", 1)[0].strip()
+        if raw_pid.isdigit():
+            try:
+                product_id = int(raw_pid)
+                from database import (
+                    sync_single_provider_product,
+                    get_user_product_price,
+                    get_user_discount,
+                    is_subscribed_stock_notification,
+                )
+                from utils import format_product_message
+
+                product, stock_count = await sync_single_provider_product(product_id, bot=bot)
+                if product:
+                    has_stock = stock_count > 0
+                    custom_price = await get_user_product_price(user_id, product_id)
+                    discount_pct = await get_user_discount(user_id) if not custom_price else 0.0
+                    p_text, p_entities, p_parse_mode = format_product_message(
+                        product, lang, stock_count, discount_pct=discount_pct, custom_price=custom_price
+                    )
+                    is_sub = False if has_stock else await is_subscribed_stock_notification(user_id, product_id)
+                    prod_cat_id = dict(product).get("category_id")
+                    p_kb = keyboards.get_product_view_keyboard(
+                        product_id, has_stock, lang, is_subscribed=is_sub, category_id=prod_cat_id
+                    )
+                    if p_entities:
+                        try:
+                            await message.answer(p_text, reply_markup=p_kb, entities=p_entities)
+                        except Exception:
+                            await message.answer(p_text, reply_markup=p_kb, parse_mode=None)
+                    else:
+                        try:
+                            await message.answer(p_text, reply_markup=p_kb, parse_mode=p_parse_mode)
+                        except Exception:
+                            await message.answer(p_text, reply_markup=p_kb, parse_mode=None)
+            except Exception as dl_err:
+                logger.warning(f"Failed to open deep-linked product {raw_pid}: {dl_err}")
+    elif start_arg == "inline_open":
+        try:
+            from handlers.shop import show_products_list
+            await show_products_list(message, lang)
+        except Exception as shop_err:
+            logger.warning(f"Failed to open shop list from inline_open: {shop_err}")
+
 @router.message(F.text.in_(get_button_variants('btn_language')))
 async def show_language_menu(message: Message, lang='en'):
     from database import get_language_emojis
