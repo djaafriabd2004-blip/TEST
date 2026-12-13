@@ -683,10 +683,11 @@ async def send_message_with_retry(send_func, *args, retries=3, delay=1.5, **kwar
     with retry logic in case of network glitches or connection resets on hosting platforms.
     Falls back cleanly if message_effect_id or Markdown entities fail.
     """
+    working_args = list(args)
     working_kwargs = kwargs.copy()
     for attempt in range(1, retries + 1):
         try:
-            return await send_func(*args, **working_kwargs)
+            return await send_func(*working_args, **working_kwargs)
         except Exception as e:
             err_str = str(e).lower()
             if any(perm in err_str for perm in [
@@ -697,26 +698,52 @@ async def send_message_with_retry(send_func, *args, retries=3, delay=1.5, **kwar
             if ("effect" in err_str) and "message_effect_id" in working_kwargs:
                 working_kwargs.pop("message_effect_id", None)
                 try:
-                    return await send_func(*args, **working_kwargs)
+                    return await send_func(*working_args, **working_kwargs)
                 except Exception as eff_e:
                     logger.warning(f"Retry without message_effect_id failed: {eff_e}")
-            if ("custom_emoji" in err_str or "document_invalid" in err_str) and working_kwargs.get("reply_markup") is not None:
-                try:
-                    from keyboards import strip_keyboard_custom_emojis
-                    working_kwargs["reply_markup"] = strip_keyboard_custom_emojis(working_kwargs["reply_markup"])
-                    return await send_func(*args, **working_kwargs)
-                except Exception as emoji_kb_e:
-                    logger.warning(f"Retry without keyboard custom emojis failed: {emoji_kb_e}")
+            if "custom_emoji" in err_str or "document_invalid" in err_str:
+                import re as _re
+                changed = False
+                if working_kwargs.get("reply_markup") is not None:
+                    try:
+                        from keyboards import strip_keyboard_custom_emojis
+                        working_kwargs["reply_markup"] = strip_keyboard_custom_emojis(working_kwargs["reply_markup"])
+                        changed = True
+                    except Exception:
+                        pass
+                for txt_key in ("text", "caption"):
+                    if isinstance(working_kwargs.get(txt_key), str) and "<tg-emoji" in working_kwargs[txt_key]:
+                        working_kwargs[txt_key] = _re.sub(
+                            r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>",
+                            r"\1",
+                            working_kwargs[txt_key],
+                            flags=_re.S,
+                        )
+                        changed = True
+                for a_idx, a_val in enumerate(working_args):
+                    if isinstance(a_val, str) and "<tg-emoji" in a_val:
+                        working_args[a_idx] = _re.sub(
+                            r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>",
+                            r"\1",
+                            a_val,
+                            flags=_re.S,
+                        )
+                        changed = True
+                if changed:
+                    try:
+                        return await send_func(*working_args, **working_kwargs)
+                    except Exception as emoji_kb_e:
+                        logger.warning(f"Retry without custom emojis failed: {emoji_kb_e}")
             if ("can't parse entities" in err_str or "entity" in err_str or "find end of the entity" in err_str) and "parse_mode" in working_kwargs:
                 working_kwargs["parse_mode"] = None
                 try:
-                    return await send_func(*args, **working_kwargs)
+                    return await send_func(*working_args, **working_kwargs)
                 except Exception as inner_e:
                     inner_err = str(inner_e).lower()
                     if ("effect" in inner_err) and "message_effect_id" in working_kwargs:
                         working_kwargs.pop("message_effect_id", None)
                         try:
-                            return await send_func(*args, **working_kwargs)
+                            return await send_func(*working_args, **working_kwargs)
                         except Exception:
                             pass
                     logger.warning(f"Fallback with parse_mode=None failed: {inner_e}")
@@ -825,17 +852,22 @@ async def start_auto_sales_proof_loop(bot):
 
 async def build_available_products_messages(
     bot_username: str = "",
-    lang: str = "ar",
+    lang: str = "en",
     refresh_stock: bool = False,
 ):
     """
-    Generates a clean, ready-to-publish HTML catalog message (automatically chunked under
-    Telegram's 4096-char limit) listing all currently IN-STOCK products with their live prices.
+    Generates a sleek, organized, 100% English HTML catalog notification grouped into
+    clean category <blockquote> cards (automatically chunked under Telegram's 4096-char
+    limit with balanced tags) listing all currently IN-STOCK products & live prices.
     Returns (messages_list, available_count).
     """
     from database import get_products, get_categories, get_all_stock_counts, get_setting
+    from localization import alpha_sort_key, strip_leading_emoji
 
-    store_name = (await get_setting("store_name", "Digital Store") or "Digital Store").strip()
+    raw_store_name = (await get_setting("store_name", "Digital Store") or "Digital Store").strip()
+    custom_on = (await get_setting("custom_emojis_enabled", "1")) != "0"
+    clean_store = (strip_leading_emoji(raw_store_name) or raw_store_name).strip()
+
     products = await get_products()
     if not products:
         return [], 0
@@ -849,122 +881,142 @@ async def build_available_products_messages(
         if cnt <= 0:
             continue
         unit_p = float(get_product_unit_price(p, 1) or p.get("price") or 0.0)
-        name_txt = (
-            p.get(f"name_{lang}")
-            or p.get("name_en")
+        raw_name = (
+            p.get("name_en")
             or p.get("name_ar")
+            or p.get("name_ru")
             or f"Product #{pid}"
-        ).strip()
+        )
+        name_txt = " ".join(str(raw_name).split())
         avail_items.append({
             "id": pid,
             "name": name_txt,
             "price": unit_p,
             "stock": cnt,
             "category_id": p.get("category_id"),
-            "sort_order": int(p.get("sort_order") or 0),
+            "raw": p,
         })
 
     if not avail_items:
         return [], 0
 
+    e_store = _render_tg_emoji("6030573613357209704", "🛍️", custom_on)   # SF#697 Shopping Bag
+    e_sparkle = _render_tg_emoji("6021425109678429764", "✨", custom_on)  # SF#454 Sparkles
+    e_box = _render_tg_emoji("6024106569430472546", "📦", custom_on)      # SF#214 Package Box
+    e_bolt = _render_tg_emoji("6023761060786346622", "⚡", custom_on)     # SF#463 Lightning Bolt
+    e_cart = _render_tg_emoji("6030664675253820292", "🛒", custom_on)     # SF#696 Shopping Cart
+
     categories = await get_categories()
-    cat_map = {}
+    cat_meta = {}
     cat_order = []
     for c in (categories or []):
         cd = dict(c)
         cid = cd["id"]
-        c_emoji = (cd.get("icon_emoji") or "📂").strip()
-        c_name = (cd.get(f"name_{lang}") or cd.get("name_en") or cd.get("name_ar") or f"Category #{cid}").strip()
-        cat_map[cid] = f"{c_emoji} <b>{html.escape(c_name)}</b>"
+        c_emoji = html.escape((cd.get("icon_emoji") or "").strip() or "📂")
+        c_custom_eid = cd.get("custom_emoji_id")
+        c_icon = _render_tg_emoji(c_custom_eid, c_emoji, custom_on) if c_custom_eid else c_emoji
+        c_name = " ".join(str(cd.get("name_en") or cd.get("name_ar") or f"Category #{cid}").split())
+        cat_meta[cid] = (c_icon, c_name)
         cat_order.append(cid)
 
-    # Organize lines grouped by category (if categories exist), sorted alphabetically
-    from localization import alpha_sort_key
     def _item_sort_key(it):
         return alpha_sort_key(it["name"])
 
     def _format_item_line(it) -> str:
         safe_name = html.escape(it["name"])
         price_s = f"${it['price']:.2f}"
-        stock_s = "♾️" if it["stock"] >= 999 else f"<code>{it['stock']}</code>"
-        return f"▫️ <b>{safe_name}</b> — 💵 <code>{price_s}</code> | 📦 {stock_s}"
+        stock_disp = format_stock_display(it["stock"], it["raw"])
+        stock_s = "♾️" if (it["stock"] >= 999 or stock_disp == "♾️") else f"<code>x{it['stock']}</code>"
+        return f"• <b>{safe_name}</b> — <code>{price_s}</code> · {stock_s}"
 
-    body_lines = []
-    used_cat_ids = {it["category_id"] for it in avail_items if it["category_id"] in cat_map}
+    # Build structured sections: list of (section_header_html, [item_line, ...])
+    sections = []
+    used_cat_ids = {it["category_id"] for it in avail_items if it["category_id"] in cat_meta}
     if used_cat_ids:
         for cid in cat_order:
             group = sorted([it for it in avail_items if it["category_id"] == cid], key=_item_sort_key)
             if not group:
                 continue
-            body_lines.append(f"\n{cat_map[cid]}")
-            for it in group:
-                body_lines.append(_format_item_line(it))
-        uncat = sorted([it for it in avail_items if it["category_id"] not in cat_map], key=_item_sort_key)
+            c_icon, c_name = cat_meta[cid]
+            sec_hdr = f"{c_icon} <b>{html.escape(c_name)}</b> <i>({len(group)})</i>"
+            sections.append((sec_hdr, [_format_item_line(it) for it in group]))
+
+        uncat = sorted([it for it in avail_items if it["category_id"] not in cat_meta], key=_item_sort_key)
         if uncat:
-            other_hdr = "📦 <b>منتجات أخرى</b>" if lang == "ar" else "📦 <b>Other Products</b>"
-            body_lines.append(f"\n{other_hdr}")
-            for it in uncat:
-                body_lines.append(_format_item_line(it))
+            sec_hdr = f"{e_box} <b>Other Products</b> <i>({len(uncat)})</i>"
+            sections.append((sec_hdr, [_format_item_line(it) for it in uncat]))
     else:
-        for it in sorted(avail_items, key=_item_sort_key):
-            body_lines.append(_format_item_line(it))
+        all_sorted = sorted(avail_items, key=_item_sort_key)
+        sec_hdr = f"{e_box} <b>Available Catalog</b> <i>({len(all_sorted)})</i>"
+        sections.append((sec_hdr, [_format_item_line(it) for it in all_sorted]))
 
-    safe_store = html.escape(store_name)
+    safe_store = html.escape(clean_store)
     total_avail = len(avail_items)
-    if lang == "ar":
-        header = (
-            f"🔥 <b>{safe_store} — المنتجات المتوفرة الآن</b> 🔥\n"
-            f"──────────────────────\n"
-            f"📦 <b>إجمالي المتوفر:</b> <code>{total_avail}</code> منتج جاهز للتسليم الفوري\n"
-        )
-        footer = (
-            f"\n──────────────────────\n"
-            f"⚡ <i>تسليم فوري وتلقائي على مدار الساعة 24/7</i>"
-        )
-        if bot_username:
-            footer += f"\n👉 <b>للشراء مباشرة عبر البوت:</b> @{html.escape(bot_username)}"
-    else:
-        header = (
-            f"🔥 <b>{safe_store} — Available Stock &amp; Prices</b> 🔥\n"
-            f"──────────────────────\n"
-            f"📦 <b>In Stock Now:</b> <code>{total_avail}</code> products ready for instant delivery\n"
-        )
-        footer = (
-            f"\n──────────────────────\n"
-            f"⚡ <i>Instant automated delivery 24/7</i>"
-        )
-        if bot_username:
-            footer += f"\n👉 <b>Order directly in our bot:</b> @{html.escape(bot_username)}"
+    header = (
+        f"{e_store} <b>{safe_store} — Live Stock &amp; Prices</b>\n"
+        f"{e_sparkle} <i>{total_avail} products in stock · Instant 24/7 Delivery</i>\n"
+        f"────────────────────\n"
+    )
+    footer = (
+        f"\n────────────────────\n"
+        f"{e_bolt} <i>Instant automated delivery 24/7</i>"
+    )
+    if bot_username:
+        footer += f"\n{e_cart} <b>Order directly:</b> @{html.escape(bot_username)}"
 
-    # Split safely into chunks <= 3700 chars so Telegram 4096 limit is never hit
-    MAX_CHUNK = 3700
+    # Chunk sections cleanly so <blockquote> tags are ALWAYS balanced & under 4096 chars
+    MAX_BODY = max(1200, 3750 - len(header) - len(footer) - 60)
     raw_chunks = []
-    current_lines = []
-    current_len = len(header) + len(footer) + 40
+    current_blocks = []
+    current_len = 0
 
-    for line in body_lines:
-        add_len = len(line) + 1
-        if current_lines and (current_len + add_len) > MAX_CHUNK:
-            raw_chunks.append("\n".join(current_lines))
-            current_lines = [line.lstrip("\n")]
-            current_len = len(header) + len(footer) + 40 + len(current_lines[0])
+    def _flush():
+        nonlocal current_blocks, current_len
+        if current_blocks:
+            raw_chunks.append("\n\n".join(current_blocks))
+            current_blocks = []
+            current_len = 0
+
+    for sec_hdr, lines in sections:
+        full_block = f"{sec_hdr}\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+        if len(full_block) <= MAX_BODY:
+            add_len = len(full_block) + (2 if current_blocks else 0)
+            if current_blocks and (current_len + add_len) > MAX_BODY:
+                _flush()
+            current_blocks.append(full_block)
+            current_len += len(full_block) + (2 if len(current_blocks) > 1 else 0)
         else:
-            current_lines.append(line)
-            current_len += add_len
+            # Large section (e.g. 50+ items): split cleanly into balanced <blockquote> sub-blocks
+            _flush()
+            sub_lines = []
+            part_idx = 0
+            for ln in lines:
+                cur_hdr = sec_hdr if part_idx == 0 else f"{sec_hdr} <i>(cont.)</i>"
+                candidate = f"{cur_hdr}\n<blockquote>" + "\n".join(sub_lines + [ln]) + "</blockquote>"
+                if sub_lines and len(candidate) > MAX_BODY:
+                    raw_chunks.append(f"{cur_hdr}\n<blockquote>" + "\n".join(sub_lines) + "</blockquote>")
+                    sub_lines = [ln]
+                    part_idx += 1
+                else:
+                    sub_lines.append(ln)
+            if sub_lines:
+                cur_hdr = sec_hdr if part_idx == 0 else f"{sec_hdr} <i>(cont.)</i>"
+                block = f"{cur_hdr}\n<blockquote>" + "\n".join(sub_lines) + "</blockquote>"
+                current_blocks.append(block)
+                current_len = len(block)
 
-    if current_lines:
-        raw_chunks.append("\n".join(current_lines))
+    _flush()
 
     messages = []
     total_parts = len(raw_chunks)
     for idx, chunk_body in enumerate(raw_chunks, 1):
         part_tag = f" ({idx}/{total_parts})" if total_parts > 1 else ""
         if idx == 1:
-            part_hdr = header.replace("</b> 🔥\n", f"{part_tag}</b> 🔥\n", 1) if part_tag else header
+            part_hdr = header.replace("</b>\n", f"{part_tag}</b>\n", 1) if part_tag else header
         else:
-            part_hdr = f"🔥 <b>{safe_store}{part_tag}</b> 🔥\n──────────────────────\n"
+            part_hdr = f"{e_store} <b>{safe_store} — Live Stock{part_tag}</b>\n────────────────────\n"
         part_ftr = footer if idx == total_parts else ""
-        messages.append(f"{part_hdr}{chunk_body.strip()}{part_ftr}")
+        messages.append(f"{part_hdr}\n{chunk_body.strip()}{part_ftr}")
 
     return messages, total_avail
 
@@ -972,11 +1024,11 @@ async def build_available_products_messages(
 async def publish_available_products_catalog(
     bot,
     target: str = "channel",
-    lang: str = "ar",
+    lang: str = "en",
     refresh_stock: bool = False,
 ):
     """
-    Publishes the available products & prices message(s) to:
+    Publishes the available products & prices message(s) (in clean organized English) to:
     - 'channel': news_channel
     - 'users': all non-banned bot users
     - 'both': both news_channel and all bot users
@@ -994,7 +1046,7 @@ async def publish_available_products_catalog(
 
     messages, avail_count = await build_available_products_messages(
         bot_username=bot_username,
-        lang=lang,
+        lang="en",
         refresh_stock=refresh_stock,
     )
     if not messages:
@@ -1010,7 +1062,7 @@ async def publish_available_products_catalog(
         }
 
     from keyboards import make_ui_inline_button
-    btn_label = "🛍️ تسوق الآن / Shop Now" if lang == "ar" else "🛍️ Shop Now"
+    btn_label = "🛍️ Shop Now"
     kb = (
         InlineKeyboardMarkup(inline_keyboard=[[make_ui_inline_button(btn_label, 'shop', url=f"https://t.me/{bot_username}", style="success")]])
         if bot_username
@@ -1054,7 +1106,8 @@ async def publish_available_products_catalog(
             try:
                 for idx, msg_txt in enumerate(messages):
                     is_last = (idx == len(messages) - 1)
-                    await bot.send_message(
+                    await send_message_with_retry(
+                        bot.send_message,
                         chat_id=uid,
                         text=msg_txt,
                         parse_mode="HTML",
@@ -1121,7 +1174,7 @@ async def start_auto_catalog_post_loop(bot):
                     if target == "channel" and (not news_ch or news_ch.lower() == "none"):
                         pass
                     else:
-                        res = await publish_available_products_catalog(bot, target=target, lang="ar", refresh_stock=False)
+                        res = await publish_available_products_catalog(bot, target=target, lang="en", refresh_stock=False)
                         if res.get("ok"):
                             await set_setting("auto_catalog_last_post_ts", str(int(now_ts)))
                             cat_logger.info(

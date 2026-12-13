@@ -2432,7 +2432,7 @@ async def cb_admin_cycle_catalog_post_target(callback: CallbackQuery, lang='en')
 
 
 async def _send_generated_catalog_preview(target_msg: Message, bot, lang: str = 'ar', refresh_stock: bool = False):
-    from utils import build_available_products_messages
+    from utils import build_available_products_messages, send_message_with_retry
     from aiogram.utils.keyboard import InlineKeyboardBuilder
 
     bot_username = ""
@@ -2444,7 +2444,7 @@ async def _send_generated_catalog_preview(target_msg: Message, bot, lang: str = 
 
     messages, avail_count = await build_available_products_messages(
         bot_username=bot_username,
-        lang=lang if lang in ("ar", "en") else "ar",
+        lang="en",
         refresh_stock=refresh_stock,
     )
 
@@ -2458,7 +2458,12 @@ async def _send_generated_catalog_preview(target_msg: Message, bot, lang: str = 
         return
 
     for idx, msg_txt in enumerate(messages):
-        await target_msg.answer(msg_txt, parse_mode="HTML", disable_web_page_preview=True)
+        await send_message_with_retry(
+            target_msg.answer,
+            text=msg_txt,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
         if idx < len(messages) - 1:
             await asyncio.sleep(0.3)
 
@@ -2535,7 +2540,7 @@ async def cb_admin_publish_catalog_now(callback: CallbackQuery, lang='en'):
     res = await publish_available_products_catalog(
         callback.bot,
         target=target,
-        lang=lang if lang in ("ar", "en") else "ar",
+        lang="en",
         refresh_stock=False,
     )
     if target == "channel":
