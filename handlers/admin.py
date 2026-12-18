@@ -2856,17 +2856,20 @@ async def cb_admin_open_web_panel(callback: CallbackQuery, lang='en'):
     admin_token = await get_or_create_admin_web_token()
     base_url = await get_bot_api_base_url()
     admin_web_url = f"{base_url.rstrip('/')}/admin/web?key={admin_token}"
+    admin_orders_url = f"{base_url.rstrip('/')}/admin/orders?key={admin_token}"
     
     builder = InlineKeyboardBuilder()
-    builder.button(text="🚀 فتح لوحة تحكم الأدمن ↗️", url=admin_web_url)
+    builder.button(text="🛒 صفحة طلبات الشراء (محلي و API) ↗️", url=admin_orders_url)
+    builder.button(text="🚀 فتح لوحة الإيداعات والدفع ↗️", url=admin_web_url)
     builder.button(text=get_text('btn_back', lang), callback_data="admin_settings_menu")
     builder.adjust(1)
     
     admin_msg = (
-        "🛡️ *لوحة تحكم الدفع والمعاملات (Admin Web Portal)*\n\n"
-        "يمكنك إدارة بوابات الدفع ومراجعة سجل المعاملات وقبول أو رفض الإيداعات من خلال المتصفح عبر الرابط الآمن أدناه:\n\n"
-        f"🔗 `{admin_web_url}`\n\n"
-        "⚠️ *تنبيه:* هذا الرابط خاص بالأدمن فقط ويحتوي على رمز الوصول السري، لا تشاركه مع أي شخص."
+        "🛡️ *لوحة تحكم الإدارة عبر الويب (Admin Web Portal)*\n\n"
+        "يمكنك متابعة *طلبات الشراء* (مفصولة بين المخزون المحلي وكل مزود API على حدة)، وإدارة بوابات الدفع وقبول/رفض الإيداعات مباشرة من المتصفح:\n\n"
+        f"🛒 *طلبات الشراء:* `{admin_orders_url}`\n"
+        f"💳 *الإيداعات والدفع:* `{admin_web_url}`\n\n"
+        "⚠️ *تنبيه:* هذه الروابط خاصة بالأدمن فقط وتحتوي على رمز الوصول السري، لا تشاركها مع أي شخص."
     )
     try:
         await callback.message.edit_text(admin_msg, reply_markup=builder.as_markup(), parse_mode="Markdown")

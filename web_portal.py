@@ -1980,9 +1980,13 @@ def render_admin_dashboard_html(stats: dict, settings: dict, payments: list, tot
     <nav class="admin-nav">
         <div class="brand">
             <span style="color:#1D64F2;">{SVG_SHIELD}</span>
-            <span>لوحة تحكم الدفع (الأدمن) | {html.escape(store_name)}</span>
+            <span>لوحة تحكم الإدارة (Admin) | {html.escape(store_name)}</span>
         </div>
-        <div class="nav-actions" style="display:flex; gap:10px; align-items:center;">
+        <div class="nav-actions" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <a href="/admin/orders" class="btn btn-primary btn-copy" style="display:inline-flex; align-items:center; gap:6px; text-decoration:none;">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+                <span>طلبات الشراء</span>
+            </a>
             <a href="/admin/web" class="btn btn-outline btn-copy">تحديث</a>
             <a href="/admin/web?key=logout" class="btn btn-danger btn-copy">تسجيل خروج</a>
         </div>
@@ -2009,8 +2013,12 @@ def render_admin_dashboard_html(stats: dict, settings: dict, payments: list, tot
         </div>
 
         <div class="tabs">
-            <div class="tab-link active" onclick="showTab('tab-tx')">سجل المعاملات ({total_count})</div>
-            <div class="tab-link" onclick="showTab('tab-settings')">إدارة بوابات وطرق الدفع</div>
+            <a href="/admin/orders" class="tab-link" style="text-decoration:none; display:inline-flex; align-items:center; gap:6px;">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+                <span>طلبات الشراء (محلي و API)</span>
+            </a>
+            <div class="tab-link active" id="tab-btn-tx" onclick="showTab('tab-tx')">سجل المعاملات ({total_count})</div>
+            <div class="tab-link" id="tab-btn-settings" onclick="showTab('tab-settings')">إدارة بوابات وطرق الدفع</div>
         </div>
 
         <!-- TRANSACTIONS TAB -->
@@ -2182,10 +2190,20 @@ def render_admin_dashboard_html(stats: dict, settings: dict, payments: list, tot
         function showTab(tabId) {{
             document.querySelectorAll('.tab-link').forEach(t => t.classList.remove('active'));
             document.querySelectorAll('.tab-page').forEach(p => p.classList.remove('active'));
-            if (tabId === 'tab-tx') document.querySelectorAll('.tab-link')[0].classList.add('active');
-            else if (tabId === 'tab-settings') document.querySelectorAll('.tab-link')[1].classList.add('active');
-            document.getElementById(tabId).classList.add('active');
+            if (tabId === 'tab-tx') {{
+                const el = document.getElementById('tab-btn-tx');
+                if (el) el.classList.add('active');
+            }} else if (tabId === 'tab-settings') {{
+                const el = document.getElementById('tab-btn-settings');
+                if (el) el.classList.add('active');
+            }}
+            const pageEl = document.getElementById(tabId);
+            if (pageEl) pageEl.classList.add('active');
         }}
+        (function() {{
+            const params = new URLSearchParams(window.location.search);
+            if (params.get('tab') === 'settings') showTab('tab-settings');
+        }})();
 
         async function actionPayment(txid, action) {{
             const actionText = (action === 'approve' ? 'قبول وشحن رصيد العميل' : 'رفض');
@@ -2248,6 +2266,1047 @@ def render_admin_dashboard_html(stats: dict, settings: dict, payments: list, tot
                 btn.textContent = "حفظ التعديلات الآن";
             }}
         }}
+    </script>
+</body>
+</html>
+"""
+
+
+def _build_orders_url(base_path: str, *, source: str = "all", provider_id: str = "", period: str = "all", search: str = "", page: int = 1) -> str:
+    from urllib.parse import urlencode
+    q = {}
+    if source and source != "all":
+        q["source"] = source
+    if provider_id and provider_id != "all":
+        q["provider_id"] = str(provider_id)
+    if period and period != "all":
+        q["period"] = period
+    if search:
+        q["q"] = search
+    if page and page > 1:
+        q["page"] = str(page)
+    return f"{base_path}?{urlencode(q)}" if q else base_path
+
+
+def render_admin_orders_html(
+    stats: dict,
+    orders: list,
+    total_count: int,
+    store_name: str,
+    *,
+    source: str = "all",
+    provider_id: str = "",
+    period: str = "all",
+    search: str = "",
+    page: int = 1,
+    page_size: int = 30,
+) -> str:
+    import math
+
+    total_orders = int(stats.get("total_orders") or 0)
+    total_items = int(stats.get("total_items") or 0)
+    total_revenue = float(stats.get("total_revenue") or 0.0)
+    orders_24h = int(stats.get("orders_24h") or 0)
+    revenue_24h = float(stats.get("revenue_24h") or 0.0)
+
+    local_orders = int(stats.get("local_orders") or 0)
+    local_items = int(stats.get("local_items") or 0)
+    local_revenue = float(stats.get("local_revenue") or 0.0)
+
+    api_orders = int(stats.get("api_orders") or 0)
+    api_items = int(stats.get("api_items") or 0)
+    api_revenue = float(stats.get("api_revenue") or 0.0)
+    api_profit_est = float(stats.get("api_profit_est") or 0.0)
+    api_has_cost = bool(stats.get("api_has_cost"))
+    providers_breakdown = stats.get("providers_breakdown") or []
+    all_providers = stats.get("all_providers") or []
+
+    local_pct = round((local_revenue / total_revenue) * 100, 1) if total_revenue > 0 else 0.0
+    api_pct = round(100.0 - local_pct, 1) if total_revenue > 0 else 0.0
+
+    src_cur = (source or "all").lower()
+    prov_cur = str(provider_id or "").strip()
+    per_cur = (period or "all").lower()
+    search_cur = str(search or "").strip()
+
+    total_pages = max(1, math.ceil(total_count / page_size)) if total_count > 0 else 1
+    page = max(1, min(page, total_pages))
+
+    # --- Provider Breakdown Chips (Local + Every API Provider) ---
+    chips_html = ""
+    is_local_chip_active = (src_cur == "local" and not prov_cur)
+    local_chip_url = _build_orders_url("/admin/orders", source="local", period=per_cur, search=search_cur)
+    chips_html += f"""
+    <a href="{html.escape(local_chip_url)}" class="prov-chip prov-chip-local {'active' if is_local_chip_active else ''}">
+        <div class="prov-chip-top">
+            <span class="prov-dot dot-local"></span>
+            <span class="prov-chip-name">المخزون المحلي (Local)</span>
+        </div>
+        <div class="prov-chip-meta">
+            <span class="prov-chip-rev">${local_revenue:.2f}</span>
+            <span class="prov-chip-cnt">{local_orders} طلب · {local_items} قطعة</span>
+        </div>
+    </a>
+    """
+
+    for pb in providers_breakdown:
+        pb_id = str(pb.get("provider_id", ""))
+        pb_name = html.escape(str(pb.get("provider_name") or "API"))
+        pb_dom = html.escape(str(pb.get("domain") or ""))
+        pb_rev = float(pb.get("revenue") or 0.0)
+        pb_cnt = int(pb.get("orders_count") or 0)
+        pb_items = int(pb.get("items_count") or 0)
+        pb_profit = float(pb.get("profit_est") or 0.0)
+        pb_has_cost = bool(pb.get("has_cost"))
+        is_pb_active = (src_cur == "api" and prov_cur == pb_id)
+        pb_url = _build_orders_url("/admin/orders", source="api", provider_id=pb_id, period=per_cur, search=search_cur)
+        id_badge = f"#{pb_id}" if pb_id.isdigit() else "قديم"
+        dom_sub = f'<span class="prov-chip-dom">{pb_dom}</span>' if pb_dom and pb_dom.lower() != pb_name.lower() else ""
+        profit_tag = f'<span class="prov-chip-profit">ربح +${pb_profit:.2f}</span>' if pb_has_cost else ""
+        chips_html += f"""
+        <a href="{html.escape(pb_url)}" class="prov-chip prov-chip-api {'active' if is_pb_active else ''}">
+            <div class="prov-chip-top">
+                <span class="prov-dot dot-api"></span>
+                <span class="prov-chip-name">{pb_name}</span>
+                <span class="prov-chip-id">{html.escape(id_badge)}</span>
+            </div>
+            {dom_sub}
+            <div class="prov-chip-meta">
+                <span class="prov-chip-rev">${pb_rev:.2f}</span>
+                <span class="prov-chip-cnt">{pb_cnt} طلب · {pb_items} قطعة</span>
+                {profit_tag}
+            </div>
+        </a>
+        """
+
+    # --- Provider Dropdown Options ---
+    prov_options_html = f'<option value="">جميع مزودي API ({len(all_providers)})</option>'
+    seen_prov_ids = set()
+    for pr in all_providers:
+        pid_str = str(pr["id"])
+        seen_prov_ids.add(pid_str)
+        p_label = f"#{pid_str} — {pr['name']}"
+        if pr.get("domain") and pr["domain"].lower() != pr["name"].lower():
+            p_label += f" ({pr['domain']})"
+        sel = "selected" if prov_cur == pid_str else ""
+        prov_options_html += f'<option value="{html.escape(pid_str)}" {sel}>{html.escape(p_label)}</option>'
+    for pb in providers_breakdown:
+        pb_id = str(pb.get("provider_id", ""))
+        if pb_id == "unknown" or (pb_id.isdigit() and pb_id not in seen_prov_ids):
+            sel = "selected" if prov_cur == pb_id else ""
+            lbl = f"#{pb_id} — {pb['provider_name']} (محذوف)" if pb_id.isdigit() else "API قديم / غير مرتبط بمزود حالي"
+            prov_options_html += f'<option value="{html.escape(pb_id)}" {sel}>{html.escape(lbl)}</option>'
+
+    # --- Build Table Rows & Mobile Cards ---
+    desktop_rows_html = ""
+    mobile_cards_html = ""
+    modal_payload = []
+
+    svg_home = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>'
+    svg_api = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>'
+    svg_eye = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>'
+
+    for idx, o in enumerate(orders):
+        oid = int(o["order_id"])
+        uid = int(o["user_id"])
+        raw_uname = o["username"] or o["first_name"] or f"User #{uid}"
+        display_user = f"@{o['username']}" if o["username"] else (o["first_name"] or f"User #{uid}")
+        safe_user = html.escape(display_user)
+        clean_handle = o["username"].replace("@", "").strip()
+        user_link_html = (
+            f'<a href="https://t.me/{html.escape(clean_handle)}" target="_blank" rel="noopener noreferrer" class="user-link">{safe_user}</a>'
+            if clean_handle
+            else f'<span class="user-link-plain">{safe_user}</span>'
+        )
+
+        prod_name = o["product_name_en"] or o["product_name_ar"] or f"Product #{o['product_id']}"
+        safe_prod = html.escape(prod_name)
+        qty = int(o["qty"])
+        total_paid = float(o["total_paid"])
+        unit_price = float(o["unit_price"])
+        src = o["source_type"]
+        prov_id_val = o["provider_id"]
+        prov_name = str(o["provider_name"] or "")
+        prov_domain = str(o["provider_domain"] or "")
+        prov_url = str(o["provider_url"] or "")
+        total_cost = float(o["total_cost"] or 0.0)
+        profit_est = o["profit_est"]
+        purchased_at = html.escape(str(o["purchased_at"] or "")[:19])
+        channel = o["channel"]
+        client_oid = str(o["client_order_id"] or "")
+
+        if src == "local":
+            source_badge_html = (
+                f'<div class="src-badge src-local">{svg_home}<span>مخزون محلي</span></div>'
+                f'<div class="src-sub">Local Stock</div>'
+            )
+            mobile_accent_cls = "order-src-local"
+        else:
+            pid_tag = f" #{prov_id_val}" if prov_id_val is not None else ""
+            sub_txt = prov_domain if (prov_domain and prov_domain.lower() != prov_name.lower()) else "External API"
+            source_badge_html = (
+                f'<div class="src-badge src-api">{svg_api}<span>{html.escape(prov_name)}{html.escape(pid_tag)}</span></div>'
+                f'<div class="src-sub">{html.escape(sub_txt)}</div>'
+            )
+            mobile_accent_cls = "order-src-api"
+
+        channel_pill = (
+            '<span class="ch-pill ch-reseller" title="تم الشراء عبر Reseller API">API موزع</span>'
+            if channel == "api"
+            else '<span class="ch-pill ch-bot">تليجرام</span>'
+        )
+        qty_pill = f'<span class="qty-pill">x{qty}</span>' if qty > 1 else '<span class="qty-pill qty-one">x1</span>'
+
+        profit_sub_html = ""
+        if src == "api" and profit_est is not None:
+            p_cls = "profit-pos" if profit_est >= 0 else "profit-neg"
+            p_sign = "+" if profit_est >= 0 else ""
+            profit_sub_html = f'<div class="cost-sub">التكلفة ${total_cost:.2f} · <span class="{p_cls}">ربح {p_sign}${profit_est:.2f}</span></div>'
+        elif qty > 1:
+            profit_sub_html = f'<div class="cost-sub">${unit_price:.2f} / قطعة</div>'
+
+        desktop_rows_html += f"""
+        <tr>
+            <td>
+                <div class="oid-cell">#{oid}</div>
+                {channel_pill}
+            </td>
+            <td>
+                <div class="prod-cell">
+                    <span class="prod-title">{safe_prod}</span>
+                    {qty_pill}
+                </div>
+                <div class="prod-sub">Product ID: #{o['product_id']}</div>
+            </td>
+            <td>{source_badge_html}</td>
+            <td>
+                <div>{user_link_html}</div>
+                <div class="uid-sub">ID: {uid}</div>
+            </td>
+            <td>
+                <div class="amt-cell">${total_paid:.2f}</div>
+                {profit_sub_html}
+            </td>
+            <td class="date-cell">{purchased_at}</td>
+            <td>
+                <button type="button" class="btn-inspect" data-idx="{idx}" onclick="openOrderModal(Number(this.dataset.idx))">
+                    {svg_eye}
+                    <span>التفاصيل</span>
+                </button>
+            </td>
+        </tr>
+        """
+
+        mobile_cards_html += f"""
+        <div class="m-card {mobile_accent_cls}">
+            <div class="m-card-header">
+                <div class="m-user-info">
+                    <span class="oid-cell">#{oid}</span>
+                    {channel_pill}
+                </div>
+                <span class="amt-cell">${total_paid:.2f}</span>
+            </div>
+            <div class="m-prod-row">
+                <span class="prod-title">{safe_prod}</span>
+                {qty_pill}
+            </div>
+            <div class="m-source-box">
+                <div>
+                    <div class="m-lbl">مصدر التنفيذ</div>
+                    <div style="margin-top:4px;">{source_badge_html}</div>
+                </div>
+                <div style="text-align:left;">
+                    <div class="m-lbl">العميل</div>
+                    <div style="margin-top:4px;">{user_link_html}</div>
+                    <div class="uid-sub">ID: {uid}</div>
+                </div>
+            </div>
+            {f'<div style="padding:0 2px;">{profit_sub_html}</div>' if profit_sub_html else ''}
+            <div class="m-card-footer-row">
+                <span class="m-date">{purchased_at}</span>
+                <button type="button" class="btn-inspect" data-idx="{idx}" onclick="openOrderModal(Number(this.dataset.idx))">
+                    {svg_eye}
+                    <span>الأكواد والتفاصيل</span>
+                </button>
+            </div>
+        </div>
+        """
+
+        modal_payload.append({
+            "order_id": oid,
+            "order_ids": o["order_ids"],
+            "purchased_at": str(o["purchased_at"] or ""),
+            "user_id": uid,
+            "user_display": display_user,
+            "username": clean_handle,
+            "product_id": int(o["product_id"]),
+            "product_name": prod_name,
+            "qty": qty,
+            "unit_price": unit_price,
+            "total_paid": total_paid,
+            "source_type": src,
+            "provider_id": prov_id_val,
+            "provider_name": prov_name,
+            "provider_url": prov_url,
+            "provider_domain": prov_domain,
+            "unit_cost": float(o["unit_cost"] or 0.0),
+            "total_cost": total_cost,
+            "profit_est": profit_est,
+            "channel": channel,
+            "client_order_id": client_oid,
+            "stock_ids": o["stock_ids"],
+            "items": o["items"],
+        })
+
+    if not desktop_rows_html:
+        desktop_rows_html = '<tr><td colspan="7" style="text-align:center; padding:36px; color:var(--text-muted);">لا توجد طلبات شراء مطابقة لمعايير البحث أو الفلترة الحالية</td></tr>'
+        mobile_cards_html = '<div style="text-align:center; padding:36px; color:var(--text-muted); background:var(--bg-card); border-radius:14px; border:1px solid var(--border);">لا توجد طلبات شراء مطابقة لمعايير البحث أو الفلترة الحالية</div>'
+
+    # Filter tab URLs
+    url_all = _build_orders_url("/admin/orders", source="all", period=per_cur, search=search_cur)
+    url_local = _build_orders_url("/admin/orders", source="local", period=per_cur, search=search_cur)
+    url_api = _build_orders_url("/admin/orders", source="api", provider_id=prov_cur, period=per_cur, search=search_cur)
+    url_export = _build_orders_url("/api/admin/orders/export", source=src_cur, provider_id=prov_cur, period=per_cur, search=search_cur)
+    url_refresh = _build_orders_url("/admin/orders", source=src_cur, provider_id=prov_cur, period=per_cur, search=search_cur, page=page)
+
+    # Pagination HTML
+    pagination_html = ""
+    if total_pages > 1:
+        prev_btn = (
+            f'<a href="{html.escape(_build_orders_url("/admin/orders", source=src_cur, provider_id=prov_cur, period=per_cur, search=search_cur, page=page - 1))}" class="btn btn-outline page-btn">السابق</a>'
+            if page > 1
+            else '<span class="btn btn-outline page-btn disabled">السابق</span>'
+        )
+        next_btn = (
+            f'<a href="{html.escape(_build_orders_url("/admin/orders", source=src_cur, provider_id=prov_cur, period=per_cur, search=search_cur, page=page + 1))}" class="btn btn-outline page-btn">التالي</a>'
+            if page < total_pages
+            else '<span class="btn btn-outline page-btn disabled">التالي</span>'
+        )
+        pagination_html = f"""
+        <div class="pagination-bar">
+            {prev_btn}
+            <span class="page-info">صفحة <strong>{page}</strong> من <strong>{total_pages}</strong> ({total_count} طلب)</span>
+            {next_btn}
+        </div>
+        """
+
+    safe_json_orders = json.dumps(modal_payload, ensure_ascii=False).replace("</", "<\\/")
+
+    profit_card_val = f"+${api_profit_est:.2f}" if (api_has_cost and api_profit_est >= 0) else (f"-${abs(api_profit_est):.2f}" if api_has_cost else f"{len(providers_breakdown)} مزود")
+    profit_card_lbl = "صافي الربح التقديري (API)" if api_has_cost else "مزودو API النشطون"
+    profit_card_sub = f"عبر {len(providers_breakdown)} مزود API" if api_has_cost else f"من أصل {len(all_providers)} مزود مضاف"
+
+    return f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    {COMMON_HEAD}
+    <title>طلبات الشراء (محلي و API) | {html.escape(store_name)}</title>
+    <style>
+        .admin-nav {{
+            background: var(--bg-card);
+            border-bottom: 1px solid var(--border);
+            padding: 16px 24px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+        }}
+        .admin-nav .brand {{
+            font-size: 1.12rem;
+            font-weight: 800;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }}
+        .main-wrap {{
+            max-width: 1220px;
+            width: 100%;
+            margin: 0 auto;
+            padding: 24px 16px 48px;
+        }}
+        .tabs {{
+            display: flex;
+            gap: 8px;
+            border-bottom: 1px solid var(--border);
+            margin-bottom: 22px;
+            overflow-x: auto;
+        }}
+        .tab-link {{
+            padding: 12px 18px;
+            color: var(--text-muted);
+            font-weight: 700;
+            font-size: 0.94rem;
+            cursor: pointer;
+            border-bottom: 2px solid transparent;
+            transition: all 0.2s;
+            white-space: nowrap;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }}
+        .tab-link:hover {{ color: #E2E8F0; }}
+        .tab-link.active {{ color: #fff; border-bottom-color: var(--primary); }}
+
+        /* KPI Stats */
+        .stats-grid {{
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 14px;
+            margin-bottom: 18px;
+        }}
+        .stat-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 16px 18px;
+            font-variant-numeric: tabular-nums;
+        }}
+        .stat-card .lbl {{ font-size: 0.78rem; color: var(--text-muted); margin-bottom: 6px; font-weight: 600; }}
+        .stat-card .val {{ font-size: 1.55rem; font-weight: 800; color: #fff; line-height: 1.2; }}
+        .stat-card .sub {{ font-size: 0.76rem; color: #94A3B8; margin-top: 6px; }}
+        .stat-local {{ border-top: 2px solid #10B981; }}
+        .stat-api {{ border-top: 2px solid #8B5CF6; }}
+
+        /* Source Split Visual Bar */
+        .split-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 16px 18px;
+            margin-bottom: 18px;
+        }}
+        .split-head {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 10px;
+            font-size: 0.85rem;
+            font-weight: 700;
+        }}
+        .split-legend {{
+            display: flex;
+            gap: 16px;
+            font-size: 0.8rem;
+            color: #CBD5E1;
+            font-variant-numeric: tabular-nums;
+        }}
+        .split-bar {{
+            height: 10px;
+            border-radius: 999px;
+            background: #1E293B;
+            overflow: hidden;
+            display: flex;
+        }}
+        .split-seg-local {{ background: linear-gradient(90deg, #059669, #34D399); height: 100%; transition: width 0.3s ease; }}
+        .split-seg-api {{ background: linear-gradient(90deg, #7C3AED, #38BDF8); height: 100%; transition: width 0.3s ease; }}
+
+        /* Provider Breakdown Chips */
+        .prov-grid {{
+            display: flex;
+            gap: 10px;
+            overflow-x: auto;
+            padding-bottom: 6px;
+            margin-top: 14px;
+            -webkit-overflow-scrolling: touch;
+        }}
+        .prov-chip {{
+            flex: 0 0 auto;
+            min-width: 195px;
+            background: #0D121D;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 11px 14px;
+            text-decoration: none;
+            color: inherit;
+            transition: all 0.18s;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }}
+        .prov-chip:hover {{ border-color: #475569; transform: translateY(-1px); }}
+        .prov-chip-local.active {{ border-color: #10B981; background: rgba(16, 185, 129, 0.12); }}
+        .prov-chip-api.active {{ border-color: #8B5CF6; background: rgba(139, 92, 246, 0.14); }}
+        .prov-chip-top {{ display: flex; align-items: center; gap: 7px; }}
+        .prov-dot {{ width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }}
+        .dot-local {{ background: #10B981; box-shadow: 0 0 8px rgba(16,185,129,0.6); }}
+        .dot-api {{ background: #A78BFA; box-shadow: 0 0 8px rgba(167,139,250,0.6); }}
+        .prov-chip-name {{ font-size: 0.85rem; font-weight: 700; color: #F8FAFC; white-space: nowrap; }}
+        .prov-chip-id {{ font-size: 0.7rem; color: #94A3B8; background: rgba(255,255,255,0.06); padding: 1px 6px; border-radius: 6px; }}
+        .prov-chip-dom {{ font-size: 0.72rem; color: #64748B; direction: ltr; text-align: right; }}
+        .prov-chip-meta {{ display: flex; align-items: center; gap: 8px; margin-top: 3px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }}
+        .prov-chip-rev {{ font-size: 0.92rem; font-weight: 800; color: #34D399; }}
+        .prov-chip-cnt {{ font-size: 0.74rem; color: #94A3B8; }}
+        .prov-chip-profit {{ font-size: 0.72rem; font-weight: 700; color: #38BDF8; background: rgba(56,189,248,0.12); padding: 1px 6px; border-radius: 6px; }}
+
+        /* Filter & Search Toolbar */
+        .toolbar-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 14px 16px;
+            margin-bottom: 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }}
+        .filter-pills {{
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+        }}
+        .pills-group {{
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }}
+        .filter-btn {{
+            font-size: 0.86rem;
+            padding: 8px 14px;
+            border-radius: 9px;
+            white-space: nowrap;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            border: 1px solid var(--border);
+            color: #CBD5E1;
+            background: #0D121D;
+            font-weight: 600;
+            transition: all 0.18s;
+        }}
+        .filter-btn:hover {{ border-color: #475569; color: #fff; }}
+        .filter-btn.active-all {{ background: rgba(29, 100, 242, 0.22); border-color: #3B82F6; color: #fff; }}
+        .filter-btn.active-local {{ background: rgba(16, 185, 129, 0.18); border-color: #10B981; color: #6EE7B7; }}
+        .filter-btn.active-api {{ background: rgba(139, 92, 246, 0.2); border-color: #8B5CF6; color: #DDD6FE; }}
+
+        .filter-form {{
+            display: grid;
+            grid-template-columns: 1.5fr 1.1fr 0.85fr auto auto;
+            gap: 10px;
+            align-items: center;
+        }}
+        .filter-form input, .filter-form select {{
+            width: 100%;
+            height: 40px;
+            padding: 0 12px;
+            background: #0B0E14;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            color: #F8FAFC;
+            font-size: 0.86rem;
+            font-family: inherit;
+        }}
+        .filter-form input:focus, .filter-form select:focus {{
+            outline: none;
+            border-color: var(--primary);
+        }}
+
+        /* Table Styles */
+        .table-wrap {{
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            overflow-x: auto;
+        }}
+        table {{ width: 100%; border-collapse: collapse; text-align: right; font-size: 0.88rem; font-variant-numeric: tabular-nums; }}
+        th {{ background: #0E131F; padding: 13px 14px; font-weight: 700; color: var(--text-muted); border-bottom: 1px solid var(--border); white-space: nowrap; }}
+        td {{ padding: 13px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }}
+        tr:last-child td {{ border-bottom: none; }}
+        tr:hover td {{ background: var(--bg-card-hover); }}
+
+        .oid-cell {{ font-family: monospace; font-weight: 800; color: #E2E8F0; font-size: 0.9rem; direction: ltr; display: inline-block; }}
+        .prod-cell {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+        .prod-title {{ font-weight: 700; color: #F8FAFC; }}
+        .prod-sub {{ font-size: 0.72rem; color: #64748B; margin-top: 2px; }}
+        .qty-pill {{ font-size: 0.73rem; font-weight: 800; padding: 2px 7px; border-radius: 6px; background: rgba(56, 189, 248, 0.16); color: #38BDF8; direction: ltr; }}
+        .qty-one {{ background: rgba(148, 163, 184, 0.12); color: #94A3B8; }}
+
+        .src-badge {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 8px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            white-space: nowrap;
+        }}
+        .src-local {{
+            background: rgba(16, 185, 129, 0.14);
+            border: 1px solid rgba(16, 185, 129, 0.35);
+            color: #34D399;
+        }}
+        .src-api {{
+            background: rgba(139, 92, 246, 0.16);
+            border: 1px solid rgba(139, 92, 246, 0.4);
+            color: #C4B5FD;
+        }}
+        .src-sub {{ font-size: 0.72rem; color: #64748B; margin-top: 3px; direction: ltr; text-align: right; }}
+
+        .ch-pill {{
+            display: inline-block;
+            font-size: 0.68rem;
+            font-weight: 700;
+            padding: 2px 6px;
+            border-radius: 5px;
+            margin-top: 3px;
+        }}
+        .ch-bot {{ background: rgba(59, 130, 246, 0.14); color: #60A5FA; }}
+        .ch-reseller {{ background: rgba(245, 158, 11, 0.16); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }}
+
+        .user-link {{ color: #60A5FA; text-decoration: none; font-weight: 700; }}
+        .user-link:hover {{ text-decoration: underline; }}
+        .user-link-plain {{ color: #E2E8F0; font-weight: 700; }}
+        .uid-sub {{ font-size: 0.72rem; color: #64748B; font-family: monospace; direction: ltr; display: inline-block; }}
+
+        .amt-cell {{ font-weight: 800; font-size: 0.98rem; color: #34D399; direction: ltr; display: inline-block; }}
+        .cost-sub {{ font-size: 0.72rem; color: #94A3B8; margin-top: 2px; }}
+        .profit-pos {{ color: #38BDF8; font-weight: 700; }}
+        .profit-neg {{ color: #F87171; font-weight: 700; }}
+        .date-cell {{ font-size: 0.78rem; color: #94A3B8; white-space: nowrap; direction: ltr; }}
+
+        .btn-inspect {{
+            background: rgba(29, 100, 242, 0.16);
+            border: 1px solid rgba(59, 130, 246, 0.38);
+            color: #93C5FD;
+            padding: 6px 11px;
+            border-radius: 8px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-family: inherit;
+            transition: all 0.18s;
+            white-space: nowrap;
+        }}
+        .btn-inspect:hover {{ background: rgba(29, 100, 242, 0.3); color: #fff; }}
+
+        /* Pagination */
+        .pagination-bar {{
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            gap: 14px;
+            margin-top: 20px;
+        }}
+        .page-btn {{ padding: 8px 16px; border-radius: 9px; font-size: 0.86rem; text-decoration: none; }}
+        .page-btn.disabled {{ opacity: 0.4; pointer-events: none; }}
+        .page-info {{ font-size: 0.86rem; color: #94A3B8; font-variant-numeric: tabular-nums; }}
+
+        /* Mobile Cards */
+        .mobile-cards-wrap {{ display: none; }}
+        .m-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 14px;
+            margin-bottom: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }}
+        .order-src-local {{ border-right: 3px solid #10B981; }}
+        .order-src-api {{ border-right: 3px solid #8B5CF6; }}
+        .m-card-header {{ display: flex; justify-content: space-between; align-items: center; }}
+        .m-user-info {{ display: flex; align-items: center; gap: 8px; }}
+        .m-prod-row {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
+        .m-source-box {{
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+            background: #0B0E14;
+            border: 1px solid rgba(255,255,255,0.05);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }}
+        .m-lbl {{ font-size: 0.72rem; color: var(--text-muted); font-weight: 600; }}
+        .m-card-footer-row {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.05); }}
+        .m-date {{ font-size: 0.76rem; color: var(--text-muted); direction: ltr; }}
+
+        /* Native <dialog> Modal */
+        dialog.order-dialog {{
+            background: #111827;
+            color: #F8FAFC;
+            border: 1px solid #334155;
+            border-radius: 16px;
+            padding: 0;
+            width: min(640px, 94vw);
+            max-height: 88vh;
+            margin: auto;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+            overflow: hidden;
+        }}
+        dialog.order-dialog::backdrop {{
+            background: rgba(2, 6, 23, 0.75);
+            backdrop-filter: blur(4px);
+        }}
+        .dlg-head {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 16px 20px;
+            background: #0B1120;
+            border-bottom: 1px solid #1E293B;
+        }}
+        .dlg-title {{ font-size: 1.02rem; font-weight: 800; }}
+        .dlg-close {{
+            background: rgba(255,255,255,0.08);
+            border: 1px solid rgba(255,255,255,0.12);
+            color: #E2E8F0;
+            width: 32px;
+            height: 32px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 1.1rem;
+            line-height: 1;
+        }}
+        .dlg-close:hover {{ background: rgba(239, 68, 68, 0.2); border-color: #EF4444; color: #fff; }}
+        .dlg-body {{
+            padding: 18px 20px;
+            overflow-y: auto;
+            max-height: calc(88vh - 66px);
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+        }}
+        .dlg-meta-grid {{
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+        }}
+        .dlg-kv {{
+            background: #0B0E14;
+            border: 1px solid #1E293B;
+            border-radius: 10px;
+            padding: 10px 12px;
+        }}
+        .dlg-k {{ font-size: 0.72rem; color: #94A3B8; margin-bottom: 4px; }}
+        .dlg-v {{ font-size: 0.88rem; font-weight: 700; color: #F8FAFC; word-break: break-word; }}
+        .dlg-items-head {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }}
+        .dlg-item-row {{
+            background: #06090F;
+            border: 1px solid #1E293B;
+            border-radius: 10px;
+            padding: 10px 12px;
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+            margin-top: 8px;
+        }}
+        .dlg-item-code {{
+            font-family: monospace;
+            font-size: 0.82rem;
+            color: #E2E8F0;
+            white-space: pre-wrap;
+            word-break: break-all;
+            direction: ltr;
+            text-align: left;
+            flex: 1;
+        }}
+
+        @media (max-width: 900px) {{
+            .stats-grid {{ grid-template-columns: repeat(2, 1fr); }}
+            .filter-form {{ grid-template-columns: 1fr 1fr; }}
+        }}
+        @media (max-width: 768px) {{
+            .desktop-only {{ display: none !important; }}
+            .mobile-cards-wrap {{ display: flex !important; flex-direction: column !important; }}
+            .main-wrap {{ padding: 12px 10px 40px !important; }}
+            .admin-nav {{ flex-direction: column; align-items: stretch; padding: 12px 14px; }}
+            .admin-nav .brand {{ justify-content: center; font-size: 1rem; }}
+            .admin-nav .nav-actions {{ display: flex; gap: 8px; }}
+            .admin-nav .nav-actions .btn {{ flex: 1; text-align: center; justify-content: center; }}
+            .filter-form {{ grid-template-columns: 1fr; }}
+            .dlg-meta-grid {{ grid-template-columns: 1fr; }}
+        }}
+    </style>
+</head>
+<body>
+    <nav class="admin-nav">
+        <div class="brand">
+            <span style="color:#1D64F2;">{SVG_SHIELD}</span>
+            <span>طلبات الشراء والمزودين (Admin) | {html.escape(store_name)}</span>
+        </div>
+        <div class="nav-actions" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+            <a href="/admin/web" class="btn btn-outline btn-copy" style="text-decoration:none;">الإيداعات والدفع</a>
+            <a href="{html.escape(url_refresh)}" class="btn btn-outline btn-copy" style="text-decoration:none;">تحديث</a>
+            <a href="/admin/web?key=logout" class="btn btn-danger btn-copy" style="text-decoration:none;">تسجيل خروج</a>
+        </div>
+    </nav>
+
+    <div class="main-wrap">
+        <div class="tabs">
+            <a href="/admin/orders" class="tab-link active">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+                <span>طلبات الشراء ({total_orders})</span>
+            </a>
+            <a href="/admin/web" class="tab-link">سجل المعاملات والإيداعات</a>
+            <a href="/admin/web?tab=settings" class="tab-link">إدارة بوابات وطرق الدفع</a>
+        </div>
+
+        <!-- KPI STATS -->
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="lbl">إجمالي مبيعات الفترة</div>
+                <div class="val" style="color:var(--accent);">${total_revenue:.2f}</div>
+                <div class="sub">{total_orders} طلب ({total_items} قطعة) · آخر 24س: ${revenue_24h:.2f} ({orders_24h})</div>
+            </div>
+            <div class="stat-card stat-local">
+                <div class="lbl">الطلبات المحلية (Local Stock)</div>
+                <div class="val" style="color:#34D399;">${local_revenue:.2f}</div>
+                <div class="sub">{local_orders} طلب · {local_items} قطعة ({local_pct}%)</div>
+            </div>
+            <div class="stat-card stat-api">
+                <div class="lbl">طلبات مزودي الـ API</div>
+                <div class="val" style="color:#C4B5FD;">${api_revenue:.2f}</div>
+                <div class="sub">{api_orders} طلب · {api_items} قطعة ({api_pct}%)</div>
+            </div>
+            <div class="stat-card">
+                <div class="lbl">{profit_card_lbl}</div>
+                <div class="val" style="color:#38BDF8;">{profit_card_val}</div>
+                <div class="sub">{profit_card_sub}</div>
+            </div>
+        </div>
+
+        <!-- SOURCE SPLIT + PROVIDER BREAKDOWN -->
+        <div class="split-card">
+            <div class="split-head">
+                <span>توزيع المبيعات حسب المصدر ومزود الـ API (اضغط للفلترة السريعة)</span>
+                <div class="split-legend">
+                    <span><span class="prov-dot dot-local" style="display:inline-block; margin-left:5px;"></span>محلي: {local_pct}%</span>
+                    <span><span class="prov-dot dot-api" style="display:inline-block; margin-left:5px;"></span>مزودو API: {api_pct}%</span>
+                </div>
+            </div>
+            <div class="split-bar">
+                <div class="split-seg-local" style="width:{local_pct}%;"></div>
+                <div class="split-seg-api" style="width:{api_pct}%;"></div>
+            </div>
+            <div class="prov-grid">
+                {chips_html}
+            </div>
+        </div>
+
+        <!-- FILTER & SEARCH TOOLBAR -->
+        <div class="toolbar-card">
+            <div class="filter-pills">
+                <div class="pills-group">
+                    <a href="{html.escape(url_all)}" class="filter-btn {'active-all' if src_cur == 'all' else ''}">
+                        الكل ({total_orders})
+                    </a>
+                    <a href="{html.escape(url_local)}" class="filter-btn {'active-local' if src_cur == 'local' else ''}">
+                        {svg_home}
+                        <span>طلبات محلية فقط ({local_orders})</span>
+                    </a>
+                    <a href="{html.escape(url_api)}" class="filter-btn {'active-api' if src_cur == 'api' else ''}">
+                        {svg_api}
+                        <span>طلبات API فقط ({api_orders})</span>
+                    </a>
+                </div>
+                <a href="{html.escape(url_export)}" class="btn btn-outline" style="padding:8px 14px; font-size:0.84rem; text-decoration:none; display:inline-flex; align-items:center; gap:6px;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    <span>تصدير CSV</span>
+                </a>
+            </div>
+
+            <form method="GET" action="/admin/orders" class="filter-form" id="orders-filter-form">
+                <input type="hidden" name="source" id="inp-source" value="{html.escape(src_cur)}">
+                <input type="search" name="q" value="{html.escape(search_cur)}" placeholder="بحث برقم الطلب، اسم المنتج، العميل، اسم المزود، أو الكود المسلّم...">
+                <select name="provider_id" onchange="if(this.value) document.getElementById('inp-source').value='api'; this.form.submit();">
+                    {prov_options_html}
+                </select>
+                <select name="period" onchange="this.form.submit();">
+                    <option value="all" {'selected' if per_cur == 'all' else ''}>كل الأوقات</option>
+                    <option value="24h" {'selected' if per_cur == '24h' else ''}>آخر 24 ساعة</option>
+                    <option value="7d" {'selected' if per_cur == '7d' else ''}>آخر 7 أيام</option>
+                    <option value="30d" {'selected' if per_cur == '30d' else ''}>آخر 30 يوماً</option>
+                </select>
+                <button type="submit" class="btn btn-primary" style="height:40px; padding:0 18px;">بحث</button>
+                <a href="/admin/orders" class="btn btn-outline" style="height:40px; padding:0 14px; display:inline-flex; align-items:center; justify-content:center; text-decoration:none;">مسح</a>
+            </form>
+        </div>
+
+        <!-- DESKTOP TABLE -->
+        <div class="table-wrap desktop-only">
+            <table>
+                <thead>
+                    <tr>
+                        <th>الطلب</th>
+                        <th>المنتج والكمية</th>
+                        <th>المصدر / مزود API</th>
+                        <th>العميل</th>
+                        <th>المبلغ والربح</th>
+                        <th>التاريخ</th>
+                        <th>التفاصيل</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {desktop_rows_html}
+                </tbody>
+            </table>
+        </div>
+
+        <!-- MOBILE CARDS -->
+        <div class="mobile-cards-wrap">
+            {mobile_cards_html}
+        </div>
+
+        {pagination_html}
+    </div>
+
+    <!-- NATIVE DIALOG ORDER INSPECTOR -->
+    <dialog id="order-modal" class="order-dialog">
+        <div class="dlg-head">
+            <div class="dlg-title" id="dlg-title">تفاصيل الطلب</div>
+            <button type="button" class="dlg-close" onclick="closeOrderModal()" aria-label="إغلاق">&times;</button>
+        </div>
+        <div class="dlg-body" id="dlg-body"></div>
+    </dialog>
+
+    <div class="toast" id="toast"></div>
+    <script id="orders-json" type="application/json">{safe_json_orders}</script>
+    <script>
+        const ORDERS = JSON.parse(document.getElementById('orders-json').textContent || '[]');
+        const MODAL = document.getElementById('order-modal');
+
+        function showToast(msg) {{
+            const t = document.getElementById('toast');
+            t.textContent = msg;
+            t.style.display = 'block';
+            setTimeout(() => {{ t.style.display = 'none'; }}, 2600);
+        }}
+
+        function escapeHtml(str) {{
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }}
+
+        function copyRaw(text) {{
+            if (!text) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+                navigator.clipboard.writeText(text)
+                    .then(() => showToast('✅ تم النسخ بنجاح'))
+                    .catch(() => fallbackCopy(text));
+            }} else {{
+                fallbackCopy(text);
+            }}
+        }}
+
+        function fallbackCopy(text) {{
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {{
+                document.execCommand('copy');
+                showToast('✅ تم النسخ بنجاح');
+            }} catch (e) {{
+                showToast('تعذر النسخ التلقائي');
+            }}
+            document.body.removeChild(ta);
+        }}
+
+        function openOrderModal(idx) {{
+            const o = ORDERS[idx];
+            if (!o) return;
+            document.getElementById('dlg-title').textContent = `تفاصيل الطلب #${{o.order_id}}`;
+
+            const isLocal = o.source_type === 'local';
+            const srcHtml = isLocal
+                ? '<span class="src-badge src-local">مخزون محلي (Local Stock)</span>'
+                : `<span class="src-badge src-api">API: ${{escapeHtml(o.provider_name)}}${{o.provider_id ? ' #' + o.provider_id : ''}}</span>`;
+            const provUrlHtml = (!isLocal && o.provider_url)
+                ? `<div class="dlg-kv"><div class="dlg-k">رابط مزود الـ API</div><div class="dlg-v" style="direction:ltr; text-align:left; font-size:0.8rem; color:#93C5FD;">${{escapeHtml(o.provider_url)}}</div></div>`
+                : '';
+            const costHtml = (!isLocal && o.total_cost > 0)
+                ? `<div class="dlg-kv"><div class="dlg-k">تكلفة المزود / صافي الربح</div><div class="dlg-v">التكلفة: $${{o.total_cost.toFixed(2)}} · الربح: <span class="${{o.profit_est >= 0 ? 'profit-pos' : 'profit-neg'}}">${{o.profit_est >= 0 ? '+' : ''}}$${{Number(o.profit_est).toFixed(2)}}</span></div></div>`
+                : '';
+            const clientRefHtml = o.client_order_id
+                ? `<div class="dlg-kv"><div class="dlg-k">مرجع Reseller API</div><div class="dlg-v" style="font-family:monospace; direction:ltr;">${{escapeHtml(o.client_order_id)}}</div></div>`
+                : '';
+            const stockIdsHtml = (isLocal && o.stock_ids && o.stock_ids.length)
+                ? `<div class="dlg-kv"><div class="dlg-k">معرفات المخزون المحلي (Stock IDs)</div><div class="dlg-v" style="font-family:monospace; direction:ltr;">#${{o.stock_ids.join(', #')}}</div></div>`
+                : '';
+
+            const itemsList = (o.items || []).map((item, i) => `
+                <div class="dlg-item-row">
+                    <div class="dlg-item-code">${{escapeHtml(item)}}</div>
+                    <button type="button" class="btn btn-outline" style="padding:5px 10px; font-size:0.76rem; flex-shrink:0;" onclick="copyRaw(ORDERS[${{idx}}].items[${{i}}])">نسخ</button>
+                </div>
+            `).join('');
+
+            const copyAllBtn = (o.items && o.items.length > 1)
+                ? `<button type="button" class="btn btn-primary" style="padding:5px 12px; font-size:0.78rem;" onclick="copyRaw(ORDERS[${{idx}}].items.join('\\n'))">نسخ الكل (${{o.items.length}})</button>`
+                : '';
+
+            document.getElementById('dlg-body').innerHTML = `
+                <div class="dlg-meta-grid">
+                    <div class="dlg-kv">
+                        <div class="dlg-k">المنتج والكمية</div>
+                        <div class="dlg-v">${{escapeHtml(o.product_name)}} (x${{o.qty}})</div>
+                    </div>
+                    <div class="dlg-kv">
+                        <div class="dlg-k">إجمالي المدفوع</div>
+                        <div class="dlg-v" style="color:#34D399;">$${{o.total_paid.toFixed(2)}} USD <span style="color:#94A3B8; font-size:0.78rem;">($${{o.unit_price.toFixed(2)}} / قطعة)</span></div>
+                    </div>
+                    <div class="dlg-kv">
+                        <div class="dlg-k">مصدر التنفيذ</div>
+                        <div class="dlg-v" style="margin-top:2px;">${{srcHtml}}</div>
+                    </div>
+                    <div class="dlg-kv">
+                        <div class="dlg-k">العميل وقناة الشراء</div>
+                        <div class="dlg-v">${{escapeHtml(o.user_display)}} (ID: ${{o.user_id}}) · ${{o.channel === 'api' ? 'API موزع' : 'تليجرام'}}</div>
+                    </div>
+                    <div class="dlg-kv">
+                        <div class="dlg-k">تاريخ التنفيذ</div>
+                        <div class="dlg-v" style="direction:ltr; text-align:right;">${{escapeHtml(o.purchased_at)}}</div>
+                    </div>
+                    <div class="dlg-kv">
+                        <div class="dlg-k">معرفات السجلات (Order IDs)</div>
+                        <div class="dlg-v" style="font-family:monospace; direction:ltr;">#${{(o.order_ids || [o.order_id]).join(', #')}}</div>
+                    </div>
+                    ${{provUrlHtml}}
+                    ${{costHtml}}
+                    ${{clientRefHtml}}
+                    ${{stockIdsHtml}}
+                </div>
+                <div>
+                    <div class="dlg-items-head">
+                        <strong style="font-size:0.9rem;">البيانات / الأكواد المسلّمة (${{(o.items || []).length}})</strong>
+                        ${{copyAllBtn}}
+                    </div>
+                    ${{itemsList || '<div style="color:#94A3B8; font-size:0.84rem; margin-top:8px;">لا توجد بيانات</div>'}}
+                </div>
+            `;
+            MODAL.showModal();
+        }}
+
+        function closeOrderModal() {{
+            if (MODAL.open) MODAL.close();
+        }}
+
+        MODAL.addEventListener('click', (e) => {{
+            if (e.target === MODAL) closeOrderModal();
+        }});
     </script>
 </body>
 </html>
@@ -2735,6 +3794,182 @@ async def get_admin_web_page(request: web.Request) -> web.Response:
     return response
 
 
+async def get_admin_orders_page(request: web.Request) -> web.Response:
+    from database import (
+        verify_admin_web_token,
+        get_admin_orders_dashboard_stats,
+        get_admin_orders_paginated,
+        get_setting,
+    )
+
+    provided_key = (request.query.get("key") or request.cookies.get("admin_web_key") or "").strip()
+    if provided_key == "logout":
+        resp = web.Response(text=render_admin_login_html("تم تسجيل الخروج بنجاح"), content_type="text/html")
+        resp.del_cookie("admin_web_key")
+        return resp
+
+    if not await verify_admin_web_token(provided_key):
+        return web.Response(text=render_admin_login_html("مفتاح الأدمن غير صحيح أو منتهي الصلاحية"), content_type="text/html")
+
+    source = (request.query.get("source") or "all").strip().lower()
+    if source not in ("all", "local", "api"):
+        source = "all"
+    provider_id = (request.query.get("provider_id") or "").strip()
+    if provider_id and source == "all":
+        source = "api"
+    period = (request.query.get("period") or "all").strip().lower()
+    if period not in ("all", "24h", "7d", "30d"):
+        period = "all"
+    search = (request.query.get("q") or "").strip()
+    try:
+        page = max(1, int(request.query.get("page") or "1"))
+    except ValueError:
+        page = 1
+
+    page_size = 30
+    offset = (page - 1) * page_size
+
+    stats = await get_admin_orders_dashboard_stats(period=period)
+    orders, total_count = await get_admin_orders_paginated(
+        limit=page_size,
+        offset=offset,
+        source=source,
+        provider_id=provider_id or None,
+        period=period,
+        search=search or None,
+    )
+    store_name = await get_setting("store_name", "Digital Store")
+
+    html_content = render_admin_orders_html(
+        stats,
+        orders,
+        total_count,
+        store_name,
+        source=source,
+        provider_id=provider_id,
+        period=period,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    response = web.Response(text=html_content, content_type="text/html")
+    response.set_cookie("admin_web_key", provided_key, max_age=86400 * 7, httponly=True, samesite="Lax")
+    return response
+
+
+async def api_admin_orders(request: web.Request) -> web.Response:
+    from database import (
+        verify_admin_web_token,
+        get_admin_orders_dashboard_stats,
+        get_admin_orders_paginated,
+    )
+
+    provided_key = (request.query.get("key") or request.cookies.get("admin_web_key") or "").strip()
+    if not await verify_admin_web_token(provided_key):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+    source = (request.query.get("source") or "all").strip().lower()
+    provider_id = (request.query.get("provider_id") or "").strip() or None
+    period = (request.query.get("period") or "all").strip().lower()
+    search = (request.query.get("q") or "").strip() or None
+    try:
+        limit = max(1, min(200, int(request.query.get("limit") or "30")))
+        offset = max(0, int(request.query.get("offset") or "0"))
+    except ValueError:
+        limit, offset = 30, 0
+
+    stats = await get_admin_orders_dashboard_stats(period=period)
+    orders, total_count = await get_admin_orders_paginated(
+        limit=limit,
+        offset=offset,
+        source=source,
+        provider_id=provider_id,
+        period=period,
+        search=search,
+    )
+    return web.json_response({
+        "ok": True,
+        "stats": stats,
+        "total_count": total_count,
+        "orders": orders,
+    })
+
+
+async def api_admin_orders_export(request: web.Request) -> web.Response:
+    import csv
+    import io
+    from database import verify_admin_web_token, get_admin_orders_paginated
+
+    provided_key = (request.query.get("key") or request.cookies.get("admin_web_key") or "").strip()
+    if not await verify_admin_web_token(provided_key):
+        return web.Response(text="Unauthorized", status=401)
+
+    source = (request.query.get("source") or "all").strip().lower()
+    provider_id = (request.query.get("provider_id") or "").strip() or None
+    period = (request.query.get("period") or "all").strip().lower()
+    search = (request.query.get("q") or "").strip() or None
+
+    orders, _ = await get_admin_orders_paginated(
+        limit=5000,
+        offset=0,
+        source=source,
+        provider_id=provider_id,
+        period=period,
+        search=search,
+    )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Order ID",
+        "Purchased At",
+        "User ID",
+        "Customer",
+        "Product",
+        "Quantity",
+        "Unit Price (USD)",
+        "Total Paid (USD)",
+        "Fulfillment Source",
+        "API Provider ID",
+        "API Provider Name",
+        "API Provider URL",
+        "Provider Cost (USD)",
+        "Est. Profit (USD)",
+        "Channel",
+        "Client Order Ref",
+    ])
+    for o in orders:
+        cust = f"@{o['username']}" if o["username"] else (o["first_name"] or f"User #{o['user_id']}")
+        prod = o["product_name_en"] or o["product_name_ar"] or f"Product #{o['product_id']}"
+        writer.writerow([
+            o["order_id"],
+            o["purchased_at"],
+            o["user_id"],
+            cust,
+            prod,
+            o["qty"],
+            f"{o['unit_price']:.2f}",
+            f"{o['total_paid']:.2f}",
+            "Local Stock" if o["source_type"] == "local" else "External API",
+            o["provider_id"] if o["provider_id"] is not None else "",
+            o["provider_name"] if o["source_type"] == "api" else "Local Stock",
+            o["provider_url"] if o["source_type"] == "api" else "",
+            f"{o['total_cost']:.2f}" if (o["source_type"] == "api" and o["total_cost"] > 0) else "",
+            f"{o['profit_est']:.2f}" if o["profit_est"] is not None else "",
+            "Reseller API" if o["channel"] == "api" else "Telegram Bot",
+            o["client_order_id"],
+        ])
+
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    fname = f"orders_{source}_{period}.csv"
+    return web.Response(
+        body=csv_bytes,
+        content_type="text/csv",
+        charset="utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 async def api_admin_save_settings(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -2863,6 +4098,9 @@ def setup_web_portal_routes(app: web.Application):
     app.router.add_post("/api/pay/create-xrocket", api_create_xrocket)
 
     app.router.add_get("/admin/web", get_admin_web_page)
+    app.router.add_get("/admin/orders", get_admin_orders_page)
     app.router.add_get("/admin/login", lambda req: web.Response(text=render_admin_login_html(), content_type="text/html"))
     app.router.add_post("/api/admin/save-settings", api_admin_save_settings)
     app.router.add_post("/api/admin/action-payment", api_admin_action_payment)
+    app.router.add_get("/api/admin/orders", api_admin_orders)
+    app.router.add_get("/api/admin/orders/export", api_admin_orders_export)

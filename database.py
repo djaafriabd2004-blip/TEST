@@ -205,6 +205,19 @@ async def db_init():
             order_columns = [row[1] for row in await cursor.fetchall()]
             if "client_order_id" not in order_columns:
                 await db.execute("ALTER TABLE orders ADD COLUMN client_order_id TEXT;")
+            if "source_type" not in order_columns:
+                await db.execute("ALTER TABLE orders ADD COLUMN source_type TEXT;")
+            if "provider_id" not in order_columns:
+                await db.execute("ALTER TABLE orders ADD COLUMN provider_id INTEGER;")
+            if "provider_name" not in order_columns:
+                await db.execute("ALTER TABLE orders ADD COLUMN provider_name TEXT;")
+            if "provider_url" not in order_columns:
+                await db.execute("ALTER TABLE orders ADD COLUMN provider_url TEXT;")
+            if "provider_cost" not in order_columns:
+                await db.execute("ALTER TABLE orders ADD COLUMN provider_cost REAL;")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_orders_purchased_at ON orders(purchased_at DESC);"
+        )
         
         # Payments Table
         await db.execute("""
@@ -2099,12 +2112,20 @@ async def _buy_product_internal(user_id, product_id, quantity=1, skip_balance_ch
         
         # Check if imported product and we still need items from provider
         provider_stock_data = []
+        order_provider_id = None
+        order_provider_name = None
+        order_provider_url = None
+        order_provider_cost = None
         if remaining_qty > 0 and product['provider_id'] is not None:
             # Fetch provider credentials
-            async with db.execute("SELECT base_url, api_key, field_mapping FROM providers WHERE id = ?;", (product['provider_id'],)) as prov_cursor:
+            async with db.execute("SELECT base_url, api_key, store_name, field_mapping FROM providers WHERE id = ?;", (product['provider_id'],)) as prov_cursor:
                 prov = await prov_cursor.fetchone()
                 if not prov:
                     raise Exception("Product provider configuration not found")
+            order_provider_id = product['provider_id']
+            order_provider_url = str(prov['base_url'] or "").strip()
+            raw_store_lbl = str(prov['store_name'] or "").strip() if 'store_name' in prov.keys() else ""
+            order_provider_name = raw_store_lbl or _extract_domain_label(order_provider_url) or f"Provider #{order_provider_id}"
                 
             from providers_engine import get_provider_adapter
             prov_mapping = prov['field_mapping'] if 'field_mapping' in prov.keys() else None
@@ -2165,6 +2186,7 @@ async def _buy_product_internal(user_id, product_id, quantity=1, skip_balance_ch
                         final_price_per_item = new_effective_price
 
             cost_to_pass = float(live_cost if (live_cost is not None and live_cost > 0) else (prod_dict.get('last_provider_cost') or prod_dict.get('price') or 1.00))
+            order_provider_cost = round(float(live_cost if (live_cost is not None and live_cost > 0) else (prod_dict.get('last_provider_cost') or 0.0)), 4) or None
             try:
                 delivered_items = await adapter.execute_order(
                     provider_product_id=prov_pid,
@@ -2227,17 +2249,17 @@ async def _buy_product_internal(user_id, product_id, quantity=1, skip_balance_ch
                 (user_id, now, stock_id)
             )
             await db.execute(
-                """INSERT INTO orders (user_id, product_id, stock_id, price_paid, purchased_at, stock_data, product_name_ar, product_name_en, product_name_ru, client_order_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                """INSERT INTO orders (user_id, product_id, stock_id, price_paid, purchased_at, stock_data, product_name_ar, product_name_en, product_name_ru, client_order_id, source_type, provider_id, provider_name, provider_url, provider_cost)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, NULL, 0.0);""",
                 (user_id, product['id'], stock_id, final_price_per_item, now, item_data, product['name_ar'], product['name_en'], product['name_ru'], client_order_id)
             )
             
         # Process provider items
         for item_data in provider_stock_data:
             await db.execute(
-                """INSERT INTO orders (user_id, product_id, stock_id, price_paid, purchased_at, stock_data, product_name_ar, product_name_en, product_name_ru, client_order_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
-                (user_id, product['id'], 0, final_price_per_item, now, item_data, product['name_ar'], product['name_en'], product['name_ru'], client_order_id)
+                """INSERT INTO orders (user_id, product_id, stock_id, price_paid, purchased_at, stock_data, product_name_ar, product_name_en, product_name_ru, client_order_id, source_type, provider_id, provider_name, provider_url, provider_cost)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'api', ?, ?, ?, ?);""",
+                (user_id, product['id'], 0, final_price_per_item, now, item_data, product['name_ar'], product['name_en'], product['name_ru'], client_order_id, order_provider_id, order_provider_name, order_provider_url, order_provider_cost)
             )
             
         await db.commit()
@@ -3042,6 +3064,435 @@ async def get_payments_dashboard_stats() -> dict:
         ) as cur:
             row = await cur.fetchone()
             return dict(row) if row else {}
+
+
+def _extract_domain_label(url: str) -> str:
+    """Extracts a clean domain label from a provider base URL (e.g. 'https://api.kitkart.store/v1' -> 'kitkart.store')."""
+    if not url:
+        return ""
+    try:
+        from urllib.parse import urlparse
+        raw = str(url).strip()
+        if "://" not in raw:
+            raw = "https://" + raw
+        host = (urlparse(raw).hostname or "").strip()
+        if host.startswith("www."):
+            host = host[4:]
+        return host or str(url).strip()[:40]
+    except Exception:
+        return str(url).strip()[:40]
+
+
+def _resolve_order_provider_name(prov_name: Optional[str], prov_store_name: Optional[str], prov_url: Optional[str], prov_id: Optional[int]) -> str:
+    for cand in (prov_name, prov_store_name):
+        if cand and str(cand).strip():
+            return str(cand).strip()
+    dom = _extract_domain_label(prov_url or "")
+    if dom:
+        return dom
+    if prov_id is not None:
+        return f"Provider #{prov_id}"
+    return "API خارجي غير مرتبط"
+
+
+def _period_cutoff_str(period: Optional[str]) -> Optional[str]:
+    from datetime import datetime, timedelta
+    p = str(period or "all").strip().lower()
+    hours_map = {"24h": 24, "7d": 24 * 7, "30d": 24 * 30}
+    hrs = hours_map.get(p)
+    if not hrs:
+        return None
+    return (datetime.now() - timedelta(hours=hrs)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def get_admin_orders_dashboard_stats(period: str = "all") -> dict:
+    """
+    Computes rich Admin Orders analytics separated by fulfillment source:
+    - Local Stock orders vs External Provider API orders
+    - Per-provider breakdown (orders count, units sold, revenue, cost & estimated profit)
+    Works seamlessly for both new orders (snapshot columns) and legacy historical orders.
+    """
+    from datetime import datetime, timedelta
+    cutoff_24h = (datetime.now() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+    period_cutoff = _period_cutoff_str(period)
+
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        await db.execute("PRAGMA busy_timeout = 20000;")
+        db.row_factory = aiosqlite.Row
+
+        # Configured providers list for dropdown filter
+        async with db.execute("SELECT id, store_name, base_url FROM providers ORDER BY id ASC;") as p_cur:
+            prov_rows = await p_cur.fetchall()
+        all_providers = []
+        for pr in prov_rows:
+            prd = dict(pr)
+            p_url = str(prd.get("base_url") or "").strip()
+            p_lbl = str(prd.get("store_name") or "").strip() or _extract_domain_label(p_url) or f"Provider #{prd['id']}"
+            all_providers.append({
+                "id": int(prd["id"]),
+                "name": p_lbl,
+                "url": p_url,
+                "domain": _extract_domain_label(p_url),
+            })
+
+        # Grouped batches query for accurate counts + source/provider breakdown
+        where_sql = "WHERE o.purchased_at >= ?" if period_cutoff else ""
+        params = [period_cutoff] if period_cutoff else []
+
+        batch_sql = f"""
+            SELECT
+                o.purchased_at,
+                o.user_id,
+                o.product_id,
+                CASE
+                    WHEN COALESCE(o.source_type, CASE WHEN o.stock_id > 0 THEN 'local' ELSE 'api' END) = 'local'
+                    THEN 'local'
+                    ELSE 'api'
+                END AS eff_source,
+                CASE
+                    WHEN COALESCE(o.source_type, CASE WHEN o.stock_id > 0 THEN 'local' ELSE 'api' END) = 'local'
+                    THEN NULL
+                    ELSE COALESCE(o.provider_id, p.provider_id)
+                END AS eff_provider_id,
+                MAX(o.provider_name) AS snap_prov_name,
+                MAX(pr.store_name) AS live_prov_name,
+                MAX(COALESCE(o.provider_url, pr.base_url)) AS eff_prov_url,
+                COUNT(*) AS qty,
+                ROUND(SUM(o.price_paid), 2) AS total_paid,
+                ROUND(SUM(CASE
+                    WHEN COALESCE(o.source_type, CASE WHEN o.stock_id > 0 THEN 'local' ELSE 'api' END) = 'api'
+                    THEN COALESCE(o.provider_cost, p.last_provider_cost, 0.0)
+                    ELSE 0.0
+                END), 2) AS total_cost,
+                MAX(CASE
+                    WHEN COALESCE(o.source_type, CASE WHEN o.stock_id > 0 THEN 'local' ELSE 'api' END) = 'api'
+                         AND COALESCE(o.provider_cost, p.last_provider_cost, 0.0) > 0
+                    THEN 1 ELSE 0
+                END) AS has_cost
+            FROM orders o
+            LEFT JOIN products p ON o.product_id = p.id
+            LEFT JOIN providers pr ON COALESCE(o.provider_id, p.provider_id) = pr.id
+            {where_sql}
+            GROUP BY
+                o.purchased_at,
+                o.user_id,
+                o.product_id,
+                eff_source,
+                eff_provider_id,
+                COALESCE(o.client_order_id, ''),
+                o.price_paid;
+        """
+        async with db.execute(batch_sql, params) as cur:
+            batches = await cur.fetchall()
+
+        total_orders = 0
+        total_items = 0
+        total_revenue = 0.0
+        orders_24h = 0
+        revenue_24h = 0.0
+
+        local_orders = 0
+        local_items = 0
+        local_revenue = 0.0
+
+        api_orders = 0
+        api_items = 0
+        api_revenue = 0.0
+        api_cost_total = 0.0
+        api_profit_est = 0.0
+        api_has_cost_any = False
+
+        provider_agg: Dict[str, dict] = {}
+
+        for b in batches:
+            bd = dict(b)
+            qty = int(bd.get("qty") or 1)
+            rev = float(bd.get("total_paid") or 0.0)
+            src = bd.get("eff_source") or "local"
+            ts = str(bd.get("purchased_at") or "")
+
+            total_orders += 1
+            total_items += qty
+            total_revenue += rev
+            if ts >= cutoff_24h:
+                orders_24h += 1
+                revenue_24h += rev
+
+            if src == "local":
+                local_orders += 1
+                local_items += qty
+                local_revenue += rev
+            else:
+                api_orders += 1
+                api_items += qty
+                api_revenue += rev
+                cost_v = float(bd.get("total_cost") or 0.0)
+                has_c = bool(bd.get("has_cost"))
+                if has_c and cost_v > 0:
+                    api_has_cost_any = True
+                    api_cost_total += cost_v
+                    api_profit_est += (rev - cost_v)
+
+                pid = bd.get("eff_provider_id")
+                p_url = str(bd.get("eff_prov_url") or "").strip()
+                p_name = _resolve_order_provider_name(
+                    bd.get("snap_prov_name"), bd.get("live_prov_name"), p_url, pid
+                )
+                pkey = f"id:{pid}" if pid is not None else f"name:{p_name.lower()}"
+                entry = provider_agg.get(pkey)
+                if not entry:
+                    entry = {
+                        "provider_id": int(pid) if pid is not None else "unknown",
+                        "provider_name": p_name,
+                        "provider_url": p_url,
+                        "domain": _extract_domain_label(p_url),
+                        "orders_count": 0,
+                        "items_count": 0,
+                        "revenue": 0.0,
+                        "cost_sum": 0.0,
+                        "profit_est": 0.0,
+                        "has_cost": False,
+                    }
+                    provider_agg[pkey] = entry
+                entry["orders_count"] += 1
+                entry["items_count"] += qty
+                entry["revenue"] += rev
+                if has_c and cost_v > 0:
+                    entry["has_cost"] = True
+                    entry["cost_sum"] += cost_v
+                    entry["profit_est"] += (rev - cost_v)
+
+        providers_breakdown = sorted(
+            provider_agg.values(),
+            key=lambda x: (x["revenue"], x["orders_count"]),
+            reverse=True,
+        )
+        for pb in providers_breakdown:
+            pb["revenue"] = round(pb["revenue"], 2)
+            pb["cost_sum"] = round(pb["cost_sum"], 2)
+            pb["profit_est"] = round(pb["profit_est"], 2)
+
+        return {
+            "total_orders": total_orders,
+            "total_items": total_items,
+            "total_revenue": round(total_revenue, 2),
+            "orders_24h": orders_24h,
+            "revenue_24h": round(revenue_24h, 2),
+            "local_orders": local_orders,
+            "local_items": local_items,
+            "local_revenue": round(local_revenue, 2),
+            "api_orders": api_orders,
+            "api_items": api_items,
+            "api_revenue": round(api_revenue, 2),
+            "api_cost_total": round(api_cost_total, 2),
+            "api_profit_est": round(api_profit_est, 2),
+            "api_has_cost": api_has_cost_any,
+            "providers_breakdown": providers_breakdown,
+            "all_providers": all_providers,
+        }
+
+
+async def get_admin_orders_paginated(
+    limit: int = 30,
+    offset: int = 0,
+    source: str = "all",
+    provider_id: Optional[str] = None,
+    period: str = "all",
+    search: Optional[str] = None,
+) -> tuple[List[dict], int]:
+    """
+    Fetches paginated, batch-grouped purchase orders for the Admin Web Orders page,
+    cleanly separating Local Stock orders from External Provider API orders and
+    identifying the exact provider API used for every order.
+    """
+    src_norm = str(source or "all").strip().lower()
+    prov_filter = str(provider_id or "").strip()
+    period_cutoff = _period_cutoff_str(period)
+    search_clean = str(search or "").strip()
+
+    eff_source_expr = (
+        "CASE WHEN COALESCE(o.source_type, CASE WHEN o.stock_id > 0 THEN 'local' ELSE 'api' END) = 'local' "
+        "THEN 'local' ELSE 'api' END"
+    )
+    eff_prov_id_expr = (
+        "CASE WHEN COALESCE(o.source_type, CASE WHEN o.stock_id > 0 THEN 'local' ELSE 'api' END) = 'local' "
+        "THEN NULL ELSE COALESCE(o.provider_id, p.provider_id) END"
+    )
+
+    where_clauses = []
+    params: list = []
+
+    if src_norm in ("local", "api"):
+        where_clauses.append(f"({eff_source_expr}) = ?")
+        params.append(src_norm)
+
+    if prov_filter and prov_filter.lower() != "all":
+        if prov_filter.lower() == "unknown":
+            where_clauses.append(f"({eff_source_expr}) = 'api' AND ({eff_prov_id_expr}) IS NULL")
+        elif prov_filter.isdigit():
+            where_clauses.append(f"({eff_source_expr}) = 'api' AND ({eff_prov_id_expr}) = ?")
+            params.append(int(prov_filter))
+
+    if period_cutoff:
+        where_clauses.append("o.purchased_at >= ?")
+        params.append(period_cutoff)
+
+    if search_clean:
+        like_q = f"%{search_clean}%"
+        where_clauses.append(
+            "("
+            "CAST(o.id AS TEXT) LIKE ? OR "
+            "CAST(o.user_id AS TEXT) LIKE ? OR "
+            "COALESCE(u.username, '') LIKE ? OR "
+            "COALESCE(u.first_name, '') LIKE ? OR "
+            "COALESCE(o.product_name_en, '') LIKE ? OR "
+            "COALESCE(o.product_name_ar, '') LIKE ? OR "
+            "COALESCE(o.provider_name, '') LIKE ? OR "
+            "COALESCE(pr.store_name, '') LIKE ? OR "
+            "COALESCE(o.provider_url, pr.base_url, '') LIKE ? OR "
+            "COALESCE(o.client_order_id, '') LIKE ? OR "
+            "COALESCE(o.stock_data, '') LIKE ?"
+            ")"
+        )
+        params.extend([like_q] * 11)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    base_grouped_cte = f"""
+        WITH grouped_orders AS (
+            SELECT
+                MIN(o.id) AS order_id,
+                GROUP_CONCAT(o.id, ',') AS order_ids_csv,
+                o.user_id,
+                MAX(u.username) AS username,
+                MAX(u.first_name) AS first_name,
+                o.product_id,
+                MAX(o.product_name_ar) AS product_name_ar,
+                MAX(o.product_name_en) AS product_name_en,
+                MAX(o.product_name_ru) AS product_name_ru,
+                COUNT(*) AS qty,
+                o.price_paid AS unit_price,
+                ROUND(SUM(o.price_paid), 2) AS total_paid,
+                o.purchased_at,
+                COALESCE(o.client_order_id, '') AS client_order_id,
+                ({eff_source_expr}) AS eff_source,
+                ({eff_prov_id_expr}) AS eff_provider_id,
+                MAX(o.provider_name) AS snap_prov_name,
+                MAX(pr.store_name) AS live_prov_name,
+                MAX(COALESCE(o.provider_url, pr.base_url)) AS eff_prov_url,
+                MAX(CASE
+                    WHEN ({eff_source_expr}) = 'api'
+                    THEN COALESCE(o.provider_cost, p.last_provider_cost, 0.0)
+                    ELSE 0.0
+                END) AS unit_cost,
+                ROUND(SUM(CASE
+                    WHEN ({eff_source_expr}) = 'api'
+                    THEN COALESCE(o.provider_cost, p.last_provider_cost, 0.0)
+                    ELSE 0.0
+                END), 2) AS total_cost,
+                GROUP_CONCAT(CASE WHEN o.stock_id > 0 THEN o.stock_id END, ',') AS stock_ids_csv
+            FROM orders o
+            LEFT JOIN users u ON o.user_id = u.user_id
+            LEFT JOIN products p ON o.product_id = p.id
+            LEFT JOIN providers pr ON COALESCE(o.provider_id, p.provider_id) = pr.id
+            {where_sql}
+            GROUP BY
+                o.purchased_at,
+                o.user_id,
+                o.product_id,
+                eff_source,
+                eff_provider_id,
+                COALESCE(o.client_order_id, ''),
+                o.price_paid
+        )
+    """
+
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        await db.execute("PRAGMA busy_timeout = 20000;")
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute(f"{base_grouped_cte} SELECT COUNT(*) FROM grouped_orders;", params) as c_cur:
+            c_row = await c_cur.fetchone()
+            total_count = int(c_row[0]) if c_row else 0
+
+        data_sql = f"""
+            {base_grouped_cte}
+            SELECT * FROM grouped_orders
+            ORDER BY purchased_at DESC, order_id DESC
+            LIMIT ? OFFSET ?;
+        """
+        async with db.execute(data_sql, params + [int(limit), int(offset)]) as d_cur:
+            rows = await d_cur.fetchall()
+
+        results: List[dict] = []
+        all_row_ids: List[int] = []
+        batch_id_lists: List[List[int]] = []
+
+        for r in rows:
+            rd = dict(r)
+            ids_list = [int(x) for x in str(rd.get("order_ids_csv") or "").split(",") if x.strip().isdigit()]
+            batch_id_lists.append(ids_list)
+            all_row_ids.extend(ids_list)
+
+        # Fetch exact delivered stock_data for all rows on this page in one query
+        stock_data_by_oid: Dict[int, str] = {}
+        if all_row_ids:
+            placeholders = ",".join("?" for _ in all_row_ids)
+            async with db.execute(
+                f"SELECT id, stock_data FROM orders WHERE id IN ({placeholders}) ORDER BY id ASC;",
+                all_row_ids,
+            ) as s_cur:
+                for sr in await s_cur.fetchall():
+                    stock_data_by_oid[int(sr["id"])] = str(sr["stock_data"] or "")
+
+        for r, ids_list in zip(rows, batch_id_lists):
+            rd = dict(r)
+            src = rd.get("eff_source") or "local"
+            pid = rd.get("eff_provider_id")
+            p_url = str(rd.get("eff_prov_url") or "").strip() if src == "api" else ""
+            p_name = (
+                _resolve_order_provider_name(rd.get("snap_prov_name"), rd.get("live_prov_name"), p_url, pid)
+                if src == "api"
+                else "المخزون المحلي"
+            )
+            total_paid = round(float(rd.get("total_paid") or 0.0), 2)
+            unit_price = round(float(rd.get("unit_price") or 0.0), 2)
+            unit_cost = round(float(rd.get("unit_cost") or 0.0), 2) if src == "api" else 0.0
+            total_cost = round(float(rd.get("total_cost") or 0.0), 2) if src == "api" else 0.0
+            profit_est = round(total_paid - total_cost, 2) if (src == "api" and total_cost > 0) else None
+            client_oid = str(rd.get("client_order_id") or "").strip()
+            items = [stock_data_by_oid.get(oid, "") for oid in ids_list]
+            stock_ids = [int(x) for x in str(rd.get("stock_ids_csv") or "").split(",") if x.strip().isdigit()]
+
+            results.append({
+                "order_id": int(rd["order_id"]),
+                "order_ids": ids_list,
+                "user_id": int(rd["user_id"]),
+                "username": str(rd.get("username") or "").strip(),
+                "first_name": str(rd.get("first_name") or "").strip(),
+                "product_id": int(rd["product_id"]),
+                "product_name_ar": str(rd.get("product_name_ar") or "").strip(),
+                "product_name_en": str(rd.get("product_name_en") or "").strip(),
+                "product_name_ru": str(rd.get("product_name_ru") or "").strip(),
+                "qty": int(rd.get("qty") or 1),
+                "unit_price": unit_price,
+                "total_paid": total_paid,
+                "purchased_at": str(rd.get("purchased_at") or ""),
+                "source_type": src,
+                "provider_id": int(pid) if (src == "api" and pid is not None) else None,
+                "provider_name": p_name,
+                "provider_url": p_url,
+                "provider_domain": _extract_domain_label(p_url) if src == "api" else "",
+                "unit_cost": unit_cost,
+                "total_cost": total_cost,
+                "profit_est": profit_est,
+                "channel": "api" if client_oid else "bot",
+                "client_order_id": client_oid,
+                "stock_ids": stock_ids,
+                "items": items,
+            })
+
+        return results, total_count
 
 async def get_or_create_admin_web_token() -> str:
     """
