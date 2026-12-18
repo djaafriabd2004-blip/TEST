@@ -2444,8 +2444,14 @@ def render_admin_orders_html(
         else:
             pid_tag = f" #{prov_id_val}" if prov_id_val is not None else ""
             sub_txt = prov_domain if (prov_domain and prov_domain.lower() != prov_name.lower()) else "External API"
+            is_arabic_fallback = any("\u0600" <= ch <= "\u06ff" for ch in prov_name)
+            name_span = (
+                f'<span>{html.escape(prov_name)}{html.escape(pid_tag)}</span>'
+                if is_arabic_fallback
+                else f'<span dir="ltr" style="unicode-bidi:isolate;">{html.escape(prov_name)}{html.escape(pid_tag)}</span>'
+            )
             source_badge_html = (
-                f'<div class="src-badge src-api">{svg_api}<span>{html.escape(prov_name)}{html.escape(pid_tag)}</span></div>'
+                f'<div class="src-badge src-api">{svg_api}{name_span}</div>'
                 f'<div class="src-sub">{html.escape(sub_txt)}</div>'
             )
             mobile_accent_cls = "order-src-api"
@@ -2460,10 +2466,13 @@ def render_admin_orders_html(
         profit_sub_html = ""
         if src == "api" and profit_est is not None:
             p_cls = "profit-pos" if profit_est >= 0 else "profit-neg"
-            p_sign = "+" if profit_est >= 0 else ""
-            profit_sub_html = f'<div class="cost-sub">التكلفة ${total_cost:.2f} · <span class="{p_cls}">ربح {p_sign}${profit_est:.2f}</span></div>'
+            p_sign = "+" if profit_est >= 0 else "-"
+            profit_sub_html = (
+                f'<div class="cost-sub">التكلفة <span dir="ltr">${total_cost:.2f}</span> · '
+                f'<span class="{p_cls}">ربح <span dir="ltr">{p_sign}${abs(profit_est):.2f}</span></span></div>'
+            )
         elif qty > 1:
-            profit_sub_html = f'<div class="cost-sub">${unit_price:.2f} / قطعة</div>'
+            profit_sub_html = f'<div class="cost-sub"><span dir="ltr">${unit_price:.2f}</span> / قطعة</div>'
 
         desktop_rows_html += f"""
         <tr>
@@ -2511,14 +2520,16 @@ def render_admin_orders_html(
                 {qty_pill}
             </div>
             <div class="m-source-box">
-                <div>
+                <div class="m-src-row">
                     <div class="m-lbl">مصدر التنفيذ</div>
-                    <div style="margin-top:4px;">{source_badge_html}</div>
+                    <div class="m-src-val">{source_badge_html}</div>
                 </div>
-                <div style="text-align:left;">
-                    <div class="m-lbl">العميل</div>
-                    <div style="margin-top:4px;">{user_link_html}</div>
-                    <div class="uid-sub">ID: {uid}</div>
+                <div class="m-cust-row">
+                    <span class="m-lbl">العميل</span>
+                    <div class="m-cust-val">
+                        {user_link_html}
+                        <span class="uid-sub">ID: {uid}</span>
+                    </div>
                 </div>
             </div>
             {f'<div style="padding:0 2px;">{profit_sub_html}</div>' if profit_sub_html else ''}
@@ -2602,6 +2613,10 @@ def render_admin_orders_html(
     {COMMON_HEAD}
     <title>طلبات الشراء (محلي و API) | {html.escape(store_name)}</title>
     <style>
+        html, body {{
+            overflow-x: hidden;
+            max-width: 100%;
+        }}
         .admin-nav {{
             background: var(--bg-card);
             border-bottom: 1px solid var(--border);
@@ -2610,6 +2625,7 @@ def render_admin_orders_html(
             justify-content: space-between;
             align-items: center;
             gap: 12px;
+            max-width: 100%;
         }}
         .admin-nav .brand {{
             font-size: 1.12rem;
@@ -2617,10 +2633,12 @@ def render_admin_orders_html(
             display: flex;
             align-items: center;
             gap: 10px;
+            min-width: 0;
         }}
         .main-wrap {{
             max-width: 1220px;
             width: 100%;
+            min-width: 0;
             margin: 0 auto;
             padding: 24px 16px 48px;
         }}
@@ -2630,6 +2648,8 @@ def render_admin_orders_html(
             border-bottom: 1px solid var(--border);
             margin-bottom: 22px;
             overflow-x: auto;
+            max-width: 100%;
+            min-width: 0;
         }}
         .tab-link {{
             padding: 12px 18px;
@@ -2661,6 +2681,8 @@ def render_admin_orders_html(
             border-radius: 14px;
             padding: 16px 18px;
             font-variant-numeric: tabular-nums;
+            min-width: 0;
+            overflow: hidden;
         }}
         .stat-card .lbl {{ font-size: 0.78rem; color: var(--text-muted); margin-bottom: 6px; font-weight: 600; }}
         .stat-card .val {{ font-size: 1.55rem; font-weight: 800; color: #fff; line-height: 1.2; }}
@@ -2675,6 +2697,9 @@ def render_admin_orders_html(
             border-radius: 14px;
             padding: 16px 18px;
             margin-bottom: 18px;
+            max-width: 100%;
+            min-width: 0;
+            overflow: hidden;
         }}
         .split-head {{
             display: flex;
@@ -2751,6 +2776,9 @@ def render_admin_orders_html(
             display: flex;
             flex-direction: column;
             gap: 12px;
+            max-width: 100%;
+            min-width: 0;
+            overflow: hidden;
         }}
         .filter-pills {{
             display: flex;
@@ -2835,7 +2863,9 @@ def render_admin_orders_html(
             font-size: 0.78rem;
             font-weight: 700;
             white-space: nowrap;
+            max-width: 100%;
         }}
+        .src-badge svg {{ flex-shrink: 0; }}
         .src-local {{
             background: rgba(16, 185, 129, 0.14);
             border: 1px solid rgba(16, 185, 129, 0.35);
@@ -2846,7 +2876,7 @@ def render_admin_orders_html(
             border: 1px solid rgba(139, 92, 246, 0.4);
             color: #C4B5FD;
         }}
-        .src-sub {{ font-size: 0.72rem; color: #64748B; margin-top: 3px; direction: ltr; text-align: right; }}
+        .src-sub {{ font-size: 0.72rem; color: #64748B; margin-top: 3px; direction: ltr; text-align: right; overflow-wrap: anywhere; }}
 
         .ch-pill {{
             display: inline-block;
@@ -2859,10 +2889,10 @@ def render_admin_orders_html(
         .ch-bot {{ background: rgba(59, 130, 246, 0.14); color: #60A5FA; }}
         .ch-reseller {{ background: rgba(245, 158, 11, 0.16); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.35); }}
 
-        .user-link {{ color: #60A5FA; text-decoration: none; font-weight: 700; }}
+        .user-link {{ color: #60A5FA; text-decoration: none; font-weight: 700; direction: ltr; unicode-bidi: isolate; display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }}
         .user-link:hover {{ text-decoration: underline; }}
-        .user-link-plain {{ color: #E2E8F0; font-weight: 700; }}
-        .uid-sub {{ font-size: 0.72rem; color: #64748B; font-family: monospace; direction: ltr; display: inline-block; }}
+        .user-link-plain {{ color: #E2E8F0; font-weight: 700; direction: ltr; unicode-bidi: isolate; display: inline-block; max-width: 100%; overflow-wrap: anywhere; }}
+        .uid-sub {{ font-size: 0.72rem; color: #64748B; font-family: monospace; direction: ltr; unicode-bidi: isolate; display: inline-block; }}
 
         .amt-cell {{ font-weight: 800; font-size: 0.98rem; color: #34D399; direction: ltr; display: inline-block; }}
         .cost-sub {{ font-size: 0.72rem; color: #94A3B8; margin-top: 2px; }}
@@ -2901,35 +2931,72 @@ def render_admin_orders_html(
         .page-info {{ font-size: 0.86rem; color: #94A3B8; font-variant-numeric: tabular-nums; }}
 
         /* Mobile Cards */
-        .mobile-cards-wrap {{ display: none; }}
+        .mobile-cards-wrap {{ display: none; width: 100%; max-width: 100%; min-width: 0; }}
         .m-card {{
             background: var(--bg-card);
             border: 1px solid var(--border);
             border-radius: 14px;
-            padding: 14px;
+            padding: 13px;
             margin-bottom: 12px;
             display: flex;
             flex-direction: column;
             gap: 10px;
+            width: 100%;
+            max-width: 100%;
+            min-width: 0;
+            overflow: hidden;
         }}
         .order-src-local {{ border-right: 3px solid #10B981; }}
         .order-src-api {{ border-right: 3px solid #8B5CF6; }}
-        .m-card-header {{ display: flex; justify-content: space-between; align-items: center; }}
-        .m-user-info {{ display: flex; align-items: center; gap: 8px; }}
-        .m-prod-row {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
+        .m-card-header {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; min-width: 0; }}
+        .m-user-info {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }}
+        .m-prod-row {{ display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }}
+        .m-prod-row .prod-title {{ min-width: 0; flex: 1; overflow-wrap: anywhere; line-height: 1.38; font-size: 0.92rem; }}
+        .m-prod-row .qty-pill {{ flex-shrink: 0; }}
         .m-source-box {{
             display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            gap: 10px;
+            flex-direction: column;
+            gap: 9px;
             background: #0B0E14;
-            border: 1px solid rgba(255,255,255,0.05);
+            border: 1px solid rgba(255,255,255,0.06);
             border-radius: 10px;
             padding: 10px 12px;
+            min-width: 0;
+            max-width: 100%;
         }}
-        .m-lbl {{ font-size: 0.72rem; color: var(--text-muted); font-weight: 600; }}
-        .m-card-footer-row {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,0.05); }}
-        .m-date {{ font-size: 0.76rem; color: var(--text-muted); direction: ltr; }}
+        .m-src-row {{
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            min-width: 0;
+        }}
+        .m-src-val {{ min-width: 0; max-width: 100%; }}
+        .m-src-val .src-badge {{
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+            line-height: 1.35;
+        }}
+        .m-cust-row {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            padding-top: 8px;
+            border-top: 1px solid rgba(255,255,255,0.06);
+            min-width: 0;
+            flex-wrap: wrap;
+        }}
+        .m-cust-val {{
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+            min-width: 0;
+        }}
+        .m-lbl {{ font-size: 0.72rem; color: var(--text-muted); font-weight: 600; flex-shrink: 0; }}
+        .m-card-footer-row {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.05); }}
+        .m-date {{ font-size: 0.75rem; color: var(--text-muted); direction: ltr; unicode-bidi: isolate; }}
 
         /* Native <dialog> Modal */
         dialog.order-dialog {{
@@ -3026,8 +3093,11 @@ def render_admin_orders_html(
             .desktop-only {{ display: none !important; }}
             .mobile-cards-wrap {{ display: flex !important; flex-direction: column !important; }}
             .main-wrap {{ padding: 12px 10px 40px !important; }}
+            .stats-grid {{ gap: 10px; }}
+            .stat-card {{ padding: 12px; }}
+            .stat-card .val {{ font-size: 1.25rem; }}
             .admin-nav {{ flex-direction: column; align-items: stretch; padding: 12px 14px; }}
-            .admin-nav .brand {{ justify-content: center; font-size: 1rem; }}
+            .admin-nav .brand {{ justify-content: center; font-size: 0.96rem; text-align: center; }}
             .admin-nav .nav-actions {{ display: flex; gap: 8px; }}
             .admin-nav .nav-actions .btn {{ flex: 1; text-align: center; justify-content: center; }}
             .filter-form {{ grid-template-columns: 1fr; }}
