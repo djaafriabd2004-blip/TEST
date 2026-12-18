@@ -243,6 +243,78 @@ async def show_orders_menu(message: Message, lang='en'):
     }
     await message.answer(info_text.get(lang, info_text['en']), reply_markup=builder.as_markup())
 
+@router.message(Command("history"))
+@router.message(F.text.in_(get_button_variants('btn_history')))
+async def show_history_menu(message: Message, lang='en'):
+    user_id = message.from_user.id
+    from utils import build_user_history_page, send_message_with_retry
+    text, page, total_pages, has_any = await build_user_history_page(user_id, lang=lang, filter_key='all', page=1)
+    kb = keyboards.get_history_keyboard(lang=lang, filter_key='all', page=page, total_pages=total_pages, has_events=has_any)
+    await send_message_with_retry(
+        message.answer,
+        text=text,
+        reply_markup=kb,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+@router.callback_query(F.data.startswith("hist_view_"))
+async def cb_history_view(callback: CallbackQuery, lang='en'):
+    user_id = callback.from_user.id
+    parts = callback.data.split("_")
+    # Format: hist_view_<filter>_<page>
+    filter_key = parts[2] if len(parts) >= 3 and parts[2] in ('all', 'deposits', 'purchases') else 'all'
+    try:
+        req_page = int(parts[3]) if len(parts) >= 4 else 1
+    except ValueError:
+        req_page = 1
+
+    from utils import build_user_history_page, send_message_with_retry
+    text, page, total_pages, has_any = await build_user_history_page(
+        user_id, lang=lang, filter_key=filter_key, page=req_page
+    )
+    kb = keyboards.get_history_keyboard(
+        lang=lang, filter_key=filter_key, page=page, total_pages=total_pages, has_events=has_any
+    )
+    try:
+        await send_message_with_retry(
+            callback.message.edit_text,
+            text=text,
+            reply_markup=kb,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            retries=1,
+        )
+        await callback.answer()
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            toast = "✅ السجل محدّث" if lang == "ar" else "✅ Up to date"
+            await callback.answer(toast)
+        else:
+            logger.warning(f"Failed to edit history message for {user_id}: {e}")
+            await callback.answer()
+
+@router.callback_query(F.data == "hist_noop")
+async def cb_history_noop(callback: CallbackQuery):
+    await callback.answer()
+
+@router.callback_query(F.data == "download_history_txt")
+async def cb_download_history_txt(callback: CallbackQuery, lang='en'):
+    user_id = callback.from_user.id
+    try:
+        await callback.answer("📥 جاري تجهيز الملف..." if lang == "ar" else "📥 Preparing statement...")
+    except Exception:
+        pass
+    from utils import build_user_history_txt
+    txt_content = await build_user_history_txt(user_id, lang=lang)
+    doc = BufferedInputFile(txt_content.encode("utf-8"), filename=f"history_{user_id}.txt")
+    caption = (
+        "📜 سجل النشاط المالي الكامل لحسابك"
+        if lang == "ar" else
+        "📜 Complete financial activity statement for your account"
+    )
+    await callback.message.answer_document(doc, caption=caption)
+
 @router.message(F.text.in_(get_button_variants('btn_my_preorders')))
 async def show_preorders_menu(message: Message, lang='en'):
     user_id = message.from_user.id

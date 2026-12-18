@@ -163,6 +163,16 @@ LOCALIZATION = {
         'ko': "💳 잔액 충전",
         'pt': "💳 Recarregar Saldo"
     },
+    'btn_history': {
+        'en': "📜 History",
+        'ar': "📜 سجل",
+        'ru': "📜 История",
+        'fr': "📜 Historique",
+        'zh': "📜 账单记录",
+        'hi': "📜 इतिहास",
+        'ko': "📜 이용 내역",
+        'pt': "📜 Histórico"
+    },
     'btn_web_checkout': {
         'en': "🌐 Web Checkout",
         'ar': "🌐 موقع الدفع والشحن",

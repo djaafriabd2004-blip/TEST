@@ -193,6 +193,10 @@ USER_UI_EMOJIS = {
     'regenerate_api_key':    '5807900819147724161',  # 🔄 Circular Refresh (SfSymbols)
     'revoke_api_key':        '6021413766669801212',  # 🗑 Trash Can (SfSymbols)
     'download_api_doc':      '6021454607513819417',  # 📜 Document Scroll (SfSymbols)
+    'history':               '6021454607513819417',  # 📜 Document Scroll / Ledger (SfSymbols)
+    'history_deposits':      '6030443364178992166',  # 👛 Wallet (SfSymbols)
+    'history_purchases':     '6024106569430472546',  # 📦 3D Package Box (SfSymbols)
+    'refresh':               '5807492110059838726',  # 🔄 Refresh Arrows (SfSymbols)
     'channel':               '6021726637857446455',  # 📣 Megaphone (SfSymbols)
     'verify_sub':            '6019175208240289774',  # ✅ Verified Checkmark Badge (SfSymbols)
 }
@@ -241,17 +245,28 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
         ('btn_shop', 'shop', 'primary'),
     ]
     if global_web_enabled:
-        buttons.append(('btn_web_checkout', 'web_checkout', 'primary'))
-    
-    buttons.extend([
-        ('btn_my_orders', 'orders', 'primary'),
-        ('btn_my_preorders', 'preorders', 'primary'),
-        ('btn_charge_balance', 'charge', 'primary'),
-        ('btn_referral', 'referral', 'primary'),
-        ('btn_support', 'support', 'primary'),
-        ('btn_language', 'language', 'primary'),
-        ('btn_reseller_api', 'reseller_api', 'primary'),
-    ])
+        buttons.extend([
+            ('btn_web_checkout', 'web_checkout', 'primary'),
+            ('btn_charge_balance', 'charge', 'primary'),
+            ('btn_my_orders', 'orders', 'primary'),
+            ('btn_history', 'history', 'primary'),
+            ('btn_my_preorders', 'preorders', 'primary'),
+            ('btn_referral', 'referral', 'primary'),
+            ('btn_support', 'support', 'primary'),
+            ('btn_language', 'language', 'primary'),
+            ('btn_reseller_api', 'reseller_api', 'primary'),
+        ])
+    else:
+        buttons.extend([
+            ('btn_charge_balance', 'charge', 'primary'),
+            ('btn_history', 'history', 'primary'),
+            ('btn_my_orders', 'orders', 'primary'),
+            ('btn_my_preorders', 'preorders', 'primary'),
+            ('btn_referral', 'referral', 'primary'),
+            ('btn_support', 'support', 'primary'),
+            ('btn_language', 'language', 'primary'),
+            ('btn_reseller_api', 'reseller_api', 'primary'),
+        ])
     
     for text_key, emoji_key, style in buttons:
         raw_text = get_text(text_key, lang)
@@ -267,9 +282,9 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
         builder.button(**btn_kwargs)
     
     if global_web_enabled:
-        builder.adjust(1, 2, 2, 2, 2)
+        builder.adjust(1, 2, 2, 2, 3)
     else:
-        builder.adjust(1, 2, 2, 3)
+        builder.adjust(1, 2, 2, 2, 2)
     
     if is_admin:
         # Add admin panel on its own line
@@ -992,5 +1007,112 @@ def get_admin_reorder_item_keyboard(product_id, current_pos, total_count, lang='
     builder.button(text=get_text('btn_admin_back', lang), callback_data="admin_reorder_prods")
     builder.adjust(1, 2, 1, 1)
     return builder.as_markup()
+
+
+def get_history_keyboard(
+    lang: str = 'en',
+    filter_key: str = 'all',
+    page: int = 1,
+    total_pages: int = 1,
+    has_events: bool = True,
+) -> InlineKeyboardMarkup:
+    """Builds interactive inline controls for the user's Activity / Financial Ledger."""
+    tab_labels = {
+        'all': {
+            'ar': "📜 الكل", 'en': "📜 All", 'ru': "📜 Все", 'fr': "📜 Tout",
+            'zh': "📜 全部", 'hi': "📜 सभी", 'ko': "📜 전체", 'pt': "📜 Tudo",
+        },
+        'deposits': {
+            'ar': "👛 الإيداعات", 'en': "👛 Deposits", 'ru': "👛 Депозиты", 'fr': "👛 Dépôts",
+            'zh': "👛 充值", 'hi': "👛 जमा", 'ko': "👛 충전", 'pt': "👛 Depósitos",
+        },
+        'purchases': {
+            'ar': "📦 المشتريات", 'en': "📦 Purchases", 'ru': "📦 Покупки", 'fr': "📦 Achats",
+            'zh': "📦 购买", 'hi': "📦 खरीद", 'ko': "📦 구매", 'pt': "📦 Compras",
+        },
+    }
+    refresh_labels = {
+        'ar': "🔄 تحديث", 'en': "🔄 Refresh", 'ru': "🔄 Обновить", 'fr': "🔄 Actualiser",
+        'zh': "🔄 刷新", 'hi': "🔄 रीफ़्रेश", 'ko': "🔄 새로고침", 'pt': "🔄 Atualizar",
+    }
+    export_labels = {
+        'ar': "📥 تحميل السجل TXT", 'en': "📥 Export TXT", 'ru': "📥 Скачать TXT", 'fr': "📥 Exporter TXT",
+        'zh': "📥 导出 TXT", 'hi': "📥 TXT डाउनलोड", 'ko': "📥 TXT 내보내기", 'pt': "📥 Exportar TXT",
+    }
+    prev_labels = {
+        'ar': "⬅️ السابق", 'en': "⬅️ Prev", 'ru': "⬅️ Назад", 'fr': "⬅️ Préc.",
+        'zh': "⬅️ 上一页", 'hi': "⬅️ पिछला", 'ko': "⬅️ 이전", 'pt': "⬅️ Ant.",
+    }
+    next_labels = {
+        'ar': "التالي ➡️", 'en': "Next ➡️", 'ru': "Далее ➡️", 'fr': "Suiv. ➡️",
+        'zh': "下一页 ➡️", 'hi': "अगला ➡️", 'ko': "다음 ➡️", 'pt': "Próx. ➡️",
+    }
+
+    rows = []
+
+    # Row 1: Filter tabs (All | Deposits | Purchases)
+    tab_row = []
+    tab_icons = {'all': 'history', 'deposits': 'history_deposits', 'purchases': 'history_purchases'}
+    for key in ('all', 'deposits', 'purchases'):
+        lbl = tab_labels[key].get(lang, tab_labels[key]['en'])
+        is_active = (filter_key == key)
+        tab_row.append(
+            make_ui_inline_button(
+                lbl,
+                tab_icons[key],
+                callback_data=f"hist_view_{key}_1",
+                style="success" if is_active else "primary",
+            )
+        )
+    rows.append(tab_row)
+
+    # Row 2: Pagination (only when multiple pages)
+    if total_pages > 1:
+        nav_row = []
+        if page > 1:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text=prev_labels.get(lang, prev_labels['en']),
+                    callback_data=f"hist_view_{filter_key}_{page - 1}",
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"📄 {page} / {total_pages}",
+                callback_data="hist_noop",
+            )
+        )
+        if page < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text=next_labels.get(lang, next_labels['en']),
+                    callback_data=f"hist_view_{filter_key}_{page + 1}",
+                )
+            )
+        rows.append(nav_row)
+
+    # Row 3: Export TXT + Refresh
+    action_row = []
+    if has_events:
+        action_row.append(
+            make_ui_inline_button(
+                export_labels.get(lang, export_labels['en']),
+                'download_txt',
+                callback_data="download_history_txt",
+                style="primary",
+            )
+        )
+    action_row.append(
+        make_ui_inline_button(
+            refresh_labels.get(lang, refresh_labels['en']),
+            'refresh',
+            callback_data=f"hist_view_{filter_key}_{page}",
+            style="primary",
+        )
+    )
+    rows.append(action_row)
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 

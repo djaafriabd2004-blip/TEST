@@ -695,6 +695,7 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             'orders': get_text('btn_my_orders', lang),
             'preorders': get_text('btn_my_preorders', lang),
             'charge': get_text('btn_charge_balance', lang),
+            'history': get_text('btn_history', lang),
             'referral': get_text('btn_referral', lang),
             'support': get_text('btn_support', lang),
             'language': get_text('btn_language', lang),
@@ -765,7 +766,7 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
             builder.button(text=f"🚩 {l_label}", callback_data=f"admin_set_btn_emoji_lang_{l_code}")
             
         builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-        builder.adjust(1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
+        builder.adjust(1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
         return text, builder.as_markup()
     
     builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
@@ -2175,6 +2176,7 @@ async def cb_admin_set_btn_emoji(callback: CallbackQuery, state: FSMContext, lan
         'orders': {'en': "📦 My Orders", 'ar': "📦 مشترياتي", 'ru': "📦 Мои заказы"},
         'preorders': {'en': "⏳ My Pre-orders", 'ar': "⏳ حجوزاتي", 'ru': "⏳ Мои предзаказы"},
         'charge': {'en': "💳 Charge", 'ar': "💳 شحن الرصيد", 'ru': "💳 Пополнить"},
+        'history': {'en': "📜 History", 'ar': "📜 سجل", 'ru': "📜 История"},
         'referral': {'en': "👥 Referral", 'ar': "👥 الإحالة", 'ru': "👥 Рефералы"},
         'support': {'en': "🎧 Support", 'ar': "🎧 الدعم", 'ru': "🎧 Поддержка"},
         'language': {'en': "🌐 Language", 'ar': "🌐 اللغة", 'ru': "🌐 Язык"},
@@ -2257,7 +2259,7 @@ async def process_btn_emoji(message: Message, state: FSMContext, lang='en'):
     
     btn_names = {
         'welcome': "🔷 Welcome", 'shop': "🛒 Shop", 'web_checkout': "🌐 Web Checkout", 'orders': "📦 Orders",
-        'preorders': "⏳ Pre-orders", 'charge': "💳 Charge", 'referral': "👥 Referral",
+        'preorders': "⏳ Pre-orders", 'charge': "💳 Charge", 'history': "📜 History", 'referral': "👥 Referral",
         'support': "🎧 Support", 'language': "🌐 Language", 'reseller_api': "🔑 Reseller API",
         'admin': "⚙️ Admin", 'lang_en': "🇺🇸 English Flag", 'lang_ar': "🇸🇦 Arabic Flag",
         'lang_fr': "🇫🇷 French Flag", 'lang_zh': "🇨🇳 Chinese Flag", 'lang_hi': "🇮🇳 Hindi Flag",
@@ -3727,12 +3729,23 @@ async def process_balance_user_id(message: Message, state: FSMContext, lang='en'
     await message.answer(text, reply_markup=keyboards.get_admin_user_balance_keyboard(user_id, lang))
 
 async def _apply_admin_balance_update(target_msg_or_cb, user_id: int, new_balance: float, lang='en'):
-    """Helper to update user balance, notify user if positive delta, and respond to admin."""
-    from database import set_user_balance, get_user
+    """Helper to update user balance, log ledger entry, notify user if positive delta, and respond to admin."""
+    from database import set_user_balance, get_user, log_wallet_transaction
     raw_user_before = await get_user(user_id)
     db_user_before = dict(raw_user_before) if raw_user_before else {}
     prev_balance = float(db_user_before.get('balance') or 0.0)
     await set_user_balance(user_id, new_balance)
+    diff = round(float(new_balance) - prev_balance, 2)
+    if abs(diff) >= 0.005:
+        try:
+            await log_wallet_transaction(
+                user_id=user_id,
+                tx_type="admin_add" if diff > 0 else "admin_deduct",
+                amount=diff,
+                balance_after=float(new_balance),
+            )
+        except Exception as log_err:
+            logger.warning(f"Failed to log admin balance transaction for {user_id}: {log_err}")
     
     raw_user = await get_user(user_id)
     db_user = dict(raw_user) if raw_user else {}

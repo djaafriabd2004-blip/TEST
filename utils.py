@@ -692,7 +692,8 @@ async def send_message_with_retry(send_func, *args, retries=3, delay=1.5, **kwar
             err_str = str(e).lower()
             if any(perm in err_str for perm in [
                 "forbidden", "blocked by the user", "user is deactivated",
-                "chat not found", "bot was kicked", "have no rights to send"
+                "chat not found", "bot was kicked", "have no rights to send",
+                "message is not modified"
             ]):
                 raise e
             if ("effect" in err_str) and "message_effect_id" in working_kwargs:
@@ -1354,4 +1355,528 @@ async def build_welcome_text(user_id: int, first_name: str, lang: str = "en", db
         store_stats_block=store_stats_block,
         user_id=user_id,
     )
+
+
+def format_payment_method_label(payment_method: str, lang: str = "en") -> str:
+    """Converts internal DB payment_method identifiers into clean human-readable labels."""
+    pm = str(payment_method or "").strip()
+    pm_low = pm.lower()
+    if pm_low == "telegram_stars":
+        return {
+            "ar": "نجوم تيليجرام", "ru": "Telegram Stars", "fr": "Telegram Stars",
+            "zh": "Telegram Stars", "hi": "Telegram Stars", "ko": "텔레그램 스타", "pt": "Telegram Stars",
+        }.get(lang, "Telegram Stars")
+    if pm_low.startswith("cryptobot_"):
+        return "CryptoBot"
+    if pm_low.startswith("xrocket_"):
+        return "xRocket Pay"
+    if pm_low.startswith("blockchain_"):
+        parts = pm.split("_", 2)
+        coin = parts[1].upper() if len(parts) >= 2 else "CRYPTO"
+        coin_map = {
+            "BINANCE": "Binance Pay",
+            "USDT": "USDT (BEP20)",
+            "LTC": "Litecoin (LTC)",
+            "TON": "TON",
+        }
+        return coin_map.get(coin, coin)
+    if not pm:
+        return "Deposit" if lang != "ar" else "إيداع"
+    return pm[:32]
+
+
+def _get_history_strings(lang: str) -> dict:
+    table = {
+        "ar": {
+            "title": "سجل النشاط المالي",
+            "subtitle": "تتبع كل إيداعاتك ومشترياتك وحركة رصيدك",
+            "balance": "الرصيد الحالي",
+            "deposited": "إجمالي الإيداعات",
+            "spent": "إجمالي المشتريات",
+            "reserved": "محجوز للحجوزات المسبقة",
+            "referral": "مكافآت الإحالة",
+            "admin_net": "تعديلات الإدارة",
+            "pending_note": "إيداعات قيد الانتظار",
+            "tab_all": "آخر العمليات",
+            "tab_deposits": "سجل الإيداعات والرصيد الوارد",
+            "tab_purchases": "سجل المشتريات والمدفوعات",
+            "empty_all": "لا يوجد أي نشاط مالي مسجّل بعد.\nابدأ بشحن رصيدك أو التسوق من المتجر ليظهر كل شيء هنا.",
+            "empty_deposits": "لا توجد أي عمليات إيداع مسجّلة بعد.",
+            "empty_purchases": "لا توجد أي عمليات شراء مسجّلة بعد.",
+            "deposit": "إيداع",
+            "deposit_pending": "إيداع قيد الانتظار",
+            "deposit_rejected": "إيداع مرفوض/منتهي",
+            "purchase": "شراء",
+            "preorder_active": "حجز مسبق نشط",
+            "preorder_hold": "حجز مسبق (ملغى)",
+            "preorder_refund": "استرداد حجز مسبق",
+            "referral_bonus": "مكافأة إحالة",
+            "admin_add": "إضافة رصيد من الإدارة",
+            "admin_deduct": "خصم رصيد من الإدارة",
+            "ops_unit": "عملية",
+            "orders_unit": "طلب",
+            "page_lbl": "صفحة",
+            "footer_hint": "استخدم الأزرار أدناه للفلترة أو تحميل السجل الكامل",
+        },
+        "en": {
+            "title": "Financial Activity Ledger",
+            "subtitle": "Track every deposit, purchase & balance change",
+            "balance": "Current Balance",
+            "deposited": "Total Deposited",
+            "spent": "Total Spent",
+            "reserved": "Reserved (Pre-orders)",
+            "referral": "Referral Bonuses",
+            "admin_net": "Admin Adjustments",
+            "pending_note": "Pending Deposits",
+            "tab_all": "Recent Activity",
+            "tab_deposits": "Deposits & Credits",
+            "tab_purchases": "Purchases & Spending",
+            "empty_all": "No financial activity recorded yet.\nTop up your wallet or buy a product to see your full history here.",
+            "empty_deposits": "No deposits recorded yet.",
+            "empty_purchases": "No purchases recorded yet.",
+            "deposit": "Deposit",
+            "deposit_pending": "Pending Deposit",
+            "deposit_rejected": "Rejected/Expired Deposit",
+            "purchase": "Purchase",
+            "preorder_active": "Active Pre-order",
+            "preorder_hold": "Pre-order (Cancelled)",
+            "preorder_refund": "Pre-order Refund",
+            "referral_bonus": "Referral Bonus",
+            "admin_add": "Admin Balance Credit",
+            "admin_deduct": "Admin Balance Deduction",
+            "ops_unit": "tx",
+            "orders_unit": "orders",
+            "page_lbl": "Page",
+            "footer_hint": "Use the buttons below to filter or export your full ledger",
+        },
+        "ru": {
+            "title": "История операций",
+            "subtitle": "Все пополнения, покупки и движения баланса",
+            "balance": "Текущий баланс",
+            "deposited": "Всего пополнено",
+            "spent": "Всего потрачено",
+            "reserved": "В предзаказах",
+            "referral": "Реферальные бонусы",
+            "admin_net": "Корректировки админа",
+            "pending_note": "Ожидают оплаты",
+            "tab_all": "Последние операции",
+            "tab_deposits": "Пополнения и зачисления",
+            "tab_purchases": "Покупки и списания",
+            "empty_all": "Финансовых операций пока нет.",
+            "empty_deposits": "Пополнений пока нет.",
+            "empty_purchases": "Покупок пока нет.",
+            "deposit": "Пополнение",
+            "deposit_pending": "Ожидает подтверждения",
+            "deposit_rejected": "Отклонено/Истекло",
+            "purchase": "Покупка",
+            "preorder_active": "Активный предзаказ",
+            "preorder_hold": "Предзаказ (отменён)",
+            "preorder_refund": "Возврат предзаказа",
+            "referral_bonus": "Реферальный бонус",
+            "admin_add": "Начисление от админа",
+            "admin_deduct": "Списание админом",
+            "ops_unit": "оп.",
+            "orders_unit": "зак.",
+            "page_lbl": "Стр.",
+            "footer_hint": "Используйте кнопки ниже для фильтрации или экспорта",
+        },
+        "fr": {
+            "title": "Historique Financier",
+            "subtitle": "Suivez tous vos dépôts, achats et mouvements",
+            "balance": "Solde actuel",
+            "deposited": "Total déposé",
+            "spent": "Total dépensé",
+            "reserved": "Réservé (Précommandes)",
+            "referral": "Bonus parrainage",
+            "admin_net": "Ajustements admin",
+            "pending_note": "Dépôts en attente",
+            "tab_all": "Activité récente",
+            "tab_deposits": "Dépôts & Crédits",
+            "tab_purchases": "Achats & Dépenses",
+            "empty_all": "Aucune activité financière enregistrée pour le moment.",
+            "empty_deposits": "Aucun dépôt enregistré.",
+            "empty_purchases": "Aucun achat enregistré.",
+            "deposit": "Dépôt",
+            "deposit_pending": "Dépôt en attente",
+            "deposit_rejected": "Dépôt rejeté/expiré",
+            "purchase": "Achat",
+            "preorder_active": "Précommande active",
+            "preorder_hold": "Précommande (annulée)",
+            "preorder_refund": "Remboursement précommande",
+            "referral_bonus": "Bonus parrainage",
+            "admin_add": "Crédit admin",
+            "admin_deduct": "Débit admin",
+            "ops_unit": "op.",
+            "orders_unit": "cmd.",
+            "page_lbl": "Page",
+            "footer_hint": "Utilisez les boutons ci-dessous pour filtrer ou exporter",
+        },
+        "zh": {
+            "title": "资金与账单记录",
+            "subtitle": "查看所有充值、购买及余额变动明细",
+            "balance": "当前余额",
+            "deposited": "累计充值",
+            "spent": "累计消费",
+            "reserved": "预订冻结",
+            "referral": "推广奖励",
+            "admin_net": "管理员调整",
+            "pending_note": "待确认充值",
+            "tab_all": "最近交易",
+            "tab_deposits": "充值与入账",
+            "tab_purchases": "购买与支出",
+            "empty_all": "暂无资金活动记录。",
+            "empty_deposits": "暂无充值记录。",
+            "empty_purchases": "暂无购买记录。",
+            "deposit": "充值",
+            "deposit_pending": "待确认充值",
+            "deposit_rejected": "已取消/超时",
+            "purchase": "购买",
+            "preorder_active": "进行中预订",
+            "preorder_hold": "已取消预订",
+            "preorder_refund": "预订退款",
+            "referral_bonus": "推广奖励",
+            "admin_add": "管理员加款",
+            "admin_deduct": "管理员扣款",
+            "ops_unit": "笔",
+            "orders_unit": "单",
+            "page_lbl": "页",
+            "footer_hint": "使用下方按钮筛选记录或导出完整账单",
+        },
+        "hi": {
+            "title": "वित्तीय गतिविधि इतिहास",
+            "subtitle": "अपने सभी जमा, खरीद और बैलेंस का पूरा विवरण देखें",
+            "balance": "वर्तमान बैलेंस",
+            "deposited": "कुल जमा",
+            "spent": "कुल खर्च",
+            "reserved": "प्री-ऑर्डर में आरक्षित",
+            "referral": "रेफरल बोनस",
+            "admin_net": "एडमिन समायोजन",
+            "pending_note": "लंबित जमा",
+            "tab_all": "हाल की गतिविधि",
+            "tab_deposits": "जमा और क्रेडिट",
+            "tab_purchases": "खरीद और खर्च",
+            "empty_all": "अभी तक कोई वित्तीय गतिविधि दर्ज नहीं है।",
+            "empty_deposits": "अभी तक कोई जमा नहीं है।",
+            "empty_purchases": "अभी तक कोई खरीद नहीं है।",
+            "deposit": "जमा",
+            "deposit_pending": "लंबित जमा",
+            "deposit_rejected": "अस्वीकृत/समाप्त",
+            "purchase": "खरीद",
+            "preorder_active": "सक्रिय प्री-ऑर्डर",
+            "preorder_hold": "प्री-ऑर्डर (रद्द)",
+            "preorder_refund": "प्री-ऑर्डर रिफंड",
+            "referral_bonus": "रेफरल बोनस",
+            "admin_add": "एडमिन क्रेडिट",
+            "admin_deduct": "एडमिन कटौती",
+            "ops_unit": "लेनदेन",
+            "orders_unit": "ऑर्डर",
+            "page_lbl": "पृष्ठ",
+            "footer_hint": "फ़िल्टर करने या पूरा इतिहास डाउनलोड करने के लिए नीचे क्लिक करें",
+        },
+        "ko": {
+            "title": "금융 활동 내역",
+            "subtitle": "모든 충전, 구매 및 잔액 변동 내역을 확인하세요",
+            "balance": "현재 잔액",
+            "deposited": "총 충전액",
+            "spent": "총 지출액",
+            "reserved": "사전예약 보류",
+            "referral": "추천 보너스",
+            "admin_net": "관리자 조정",
+            "pending_note": "대기 중인 충전",
+            "tab_all": "최근 활동",
+            "tab_deposits": "충전 및 입금",
+            "tab_purchases": "구매 및 지출",
+            "empty_all": "아직 기록된 활동 내역이 없습니다.",
+            "empty_deposits": "충전 내역이 없습니다.",
+            "empty_purchases": "구매 내역이 없습니다.",
+            "deposit": "충전",
+            "deposit_pending": "대기 중 충전",
+            "deposit_rejected": "거부/만료됨",
+            "purchase": "구매",
+            "preorder_active": "진행 중 사전예약",
+            "preorder_hold": "취소된 사전예약",
+            "preorder_refund": "사전예약 환불",
+            "referral_bonus": "추천 보너스",
+            "admin_add": "관리자 충전",
+            "admin_deduct": "관리자 차감",
+            "ops_unit": "건",
+            "orders_unit": "건",
+            "page_lbl": "페이지",
+            "footer_hint": "아래 버튼으로 필터링하거나 전체 내역을 다운로드하세요",
+        },
+        "pt": {
+            "title": "Histórico Financeiro",
+            "subtitle": "Acompanhe todos os depósitos, compras e movimentações",
+            "balance": "Saldo Atual",
+            "deposited": "Total Depositado",
+            "spent": "Total Gasto",
+            "reserved": "Reservado (Pré-encomendas)",
+            "referral": "Bônus de Indicação",
+            "admin_net": "Ajustes Admin",
+            "pending_note": "Depósitos Pendentes",
+            "tab_all": "Atividade Recente",
+            "tab_deposits": "Depósitos & Créditos",
+            "tab_purchases": "Compras & Gastos",
+            "empty_all": "Nenhuma atividade financeira registrada ainda.",
+            "empty_deposits": "Nenhum depósito registrado ainda.",
+            "empty_purchases": "Nenhuma compra registrada ainda.",
+            "deposit": "Depósito",
+            "deposit_pending": "Depósito Pendente",
+            "deposit_rejected": "Rejeitado/Expirado",
+            "purchase": "Compra",
+            "preorder_active": "Pré-encomenda Ativa",
+            "preorder_hold": "Pré-encomenda (Cancelada)",
+            "preorder_refund": "Reembolso Pré-encomenda",
+            "referral_bonus": "Bônus de Indicação",
+            "admin_add": "Crédito Admin",
+            "admin_deduct": "Débito Admin",
+            "ops_unit": "op.",
+            "orders_unit": "ped.",
+            "page_lbl": "Pág.",
+            "footer_hint": "Use os botões abaixo para filtrar ou exportar seu histórico",
+        },
+    }
+    return table.get(lang, table["en"])
+
+
+def _format_ledger_event_html(ev: dict, s: dict, lang: str) -> str:
+    kind = ev.get("kind", "")
+    amt = float(ev.get("amount") or 0.0)
+    ts_short = str(ev.get("created_at") or "")[:16]
+    ref_id = str(ev.get("ref_id") or "").strip()
+    title_raw = str(ev.get("title") or "").strip()
+    if len(title_raw) > 58:
+        title_raw = title_raw[:55].rstrip() + "…"
+    safe_title = html.escape(title_raw)
+    pm_label = html.escape(format_payment_method_label(ev.get("payment_method", ""), lang))
+
+    if kind == "deposit":
+        icon = "🟢"
+        amt_str = f"+${abs(amt):.2f}"
+        label = f"{s['deposit']} ({pm_label})"
+    elif kind == "deposit_pending":
+        icon = "⏳"
+        amt_str = f"${abs(amt):.2f}"
+        label = f"{s['deposit_pending']} ({pm_label})"
+    elif kind == "deposit_rejected":
+        icon = "❌"
+        amt_str = f"${abs(amt):.2f}"
+        label = f"{s['deposit_rejected']} ({pm_label})"
+    elif kind == "purchase":
+        icon = "🔴"
+        amt_str = f"-${abs(amt):.2f}"
+        label = f"{s['purchase']}: {safe_title}" if safe_title else s["purchase"]
+    elif kind == "preorder_active":
+        icon = "⏳"
+        amt_str = f"-${abs(amt):.2f}"
+        label = f"{s['preorder_active']}: {safe_title}" if safe_title else s["preorder_active"]
+    elif kind == "preorder_hold":
+        icon = "🔸"
+        amt_str = f"-${abs(amt):.2f}"
+        label = f"{s['preorder_hold']}: {safe_title}" if safe_title else s["preorder_hold"]
+    elif kind == "preorder_refund":
+        icon = "↩️"
+        amt_str = f"+${abs(amt):.2f}"
+        label = f"{s['preorder_refund']}: {safe_title}" if safe_title else s["preorder_refund"]
+    elif kind == "referral_bonus":
+        icon = "🎁"
+        amt_str = f"+${abs(amt):.2f}"
+        label = f"{s['referral_bonus']} ({safe_title})" if safe_title else s["referral_bonus"]
+    elif kind == "admin_add":
+        icon = "🟢"
+        amt_str = f"+${abs(amt):.2f}"
+        label = s["admin_add"]
+    elif kind == "admin_deduct":
+        icon = "🔴"
+        amt_str = f"-${abs(amt):.2f}"
+        label = s["admin_deduct"]
+    else:
+        icon = "🟢" if amt >= 0 else "🔴"
+        amt_str = f"+${abs(amt):.2f}" if amt >= 0 else f"-${abs(amt):.2f}"
+        label = safe_title or kind
+
+    meta_parts = []
+    if ts_short and ts_short != "1970-01-01 00:00":
+        meta_parts.append(html.escape(ts_short))
+    if ref_id:
+        meta_parts.append(html.escape(ref_id))
+    meta_line = f"\n   <i>{' · '.join(meta_parts)}</i>" if meta_parts else ""
+    return f"{icon} <b>{amt_str}</b> · {label}{meta_line}"
+
+
+async def build_user_history_page(
+    user_id: int,
+    lang: str = "en",
+    filter_key: str = "all",
+    page: int = 1,
+    page_size: int = 8,
+):
+    """
+    Builds a sleek HTML financial activity card for the user's 'سجل / History' button.
+    Returns (html_text, clamped_page, total_pages, has_any_events).
+    """
+    import math
+    from database import get_user_activity_ledger, get_setting
+
+    if filter_key not in ("all", "deposits", "purchases"):
+        filter_key = "all"
+
+    ledger = await get_user_activity_ledger(user_id, lang=lang)
+    custom_on = (await get_setting("custom_emojis_enabled", "1")) != "0"
+    s = _get_history_strings(lang)
+
+    e_doc = _render_tg_emoji("6021454607513819417", "📜", custom_on)       # SF Document Scroll
+    e_sparkle = _render_tg_emoji("6021425109678429764", "✨", custom_on)   # SF Sparkles
+    e_wallet = _render_tg_emoji("6030443364178992166", "👛", custom_on)    # SF Wallet
+    e_box = _render_tg_emoji("6024106569430472546", "📦", custom_on)       # SF Package Box
+
+    balance = ledger["balance"]
+    summ = ledger["summary"]
+    all_events = ledger["events"]
+    has_any_events = len(all_events) > 0
+
+    if filter_key == "deposits":
+        filtered = [e for e in all_events if e.get("in_deposits")]
+        sec_title = s["tab_deposits"]
+        empty_msg = s["empty_deposits"]
+    elif filter_key == "purchases":
+        filtered = [e for e in all_events if e.get("in_purchases")]
+        sec_title = s["tab_purchases"]
+        empty_msg = s["empty_purchases"]
+    else:
+        filtered = [e for e in all_events if e.get("in_all")]
+        sec_title = s["tab_all"]
+        empty_msg = s["empty_all"]
+
+    total_items = len(filtered)
+    total_pages = max(1, math.ceil(total_items / page_size)) if total_items else 1
+    page = max(1, min(int(page or 1), total_pages))
+    start_idx = (page - 1) * page_size
+    page_events = filtered[start_idx : start_idx + page_size]
+
+    # Build summary card lines
+    summary_lines = [
+        f"{e_wallet} <b>{s['balance']}:</b> <code>${balance:.2f} USD</code>",
+        f"🟢 <b>{s['deposited']}:</b> <code>+${summ['total_deposited']:.2f}</code> <i>({summ['deposit_count']} {s['ops_unit']})</i>",
+        f"🔴 <b>{s['spent']}:</b> <code>-${summ['total_spent']:.2f}</code> <i>({summ['order_batches_count']} {s['orders_unit']})</i>",
+    ]
+    if summ["reserved_preorders"] > 0:
+        summary_lines.append(
+            f"⏳ <b>{s['reserved']}:</b> <code>-${summ['reserved_preorders']:.2f}</code> <i>({summ['preorder_count']})</i>"
+        )
+    if summ["referral_earned"] > 0:
+        summary_lines.append(
+            f"🎁 <b>{s['referral']}:</b> <code>+${summ['referral_earned']:.2f}</code>"
+        )
+    if abs(summ["admin_net"]) >= 0.005:
+        sign = "+" if summ["admin_net"] > 0 else "-"
+        summary_lines.append(
+            f"🛠️ <b>{s['admin_net']}:</b> <code>{sign}${abs(summ['admin_net']):.2f}</code>"
+        )
+    if summ["pending_deposits_count"] > 0:
+        summary_lines.append(
+            f"⏳ <b>{s['pending_note']}:</b> <code>{summ['pending_deposits_count']}</code>"
+        )
+
+    header = (
+        f"{e_doc} <b>{s['title']}</b>\n"
+        f"{e_sparkle} <i>{s['subtitle']}</i>\n"
+        f"────────────────────\n"
+        f"<blockquote>" + "\n".join(summary_lines) + "</blockquote>\n\n"
+    )
+
+    page_badge = f" · {s['page_lbl']} {page}/{total_pages}" if total_pages > 1 else ""
+    sec_hdr = f"{e_box} <b>{sec_title}</b> <i>({total_items}{page_badge})</i>\n"
+
+    footer = f"\n\n<i>{s['footer_hint']}</i>"
+
+    if not page_events:
+        body = f"<blockquote><i>{html.escape(empty_msg)}</i></blockquote>"
+    else:
+        max_body = max(900, 3850 - len(header) - len(sec_hdr) - len(footer) - 40)
+        rendered_rows = []
+        cur_len = 0
+        for ev in page_events:
+            row_html = _format_ledger_event_html(ev, s, lang)
+            add_len = len(row_html) + (2 if rendered_rows else 0)
+            if rendered_rows and (cur_len + add_len) > max_body:
+                break
+            rendered_rows.append(row_html)
+            cur_len += add_len
+        body = "<blockquote>" + "\n\n".join(rendered_rows) + "</blockquote>"
+
+    full_text = f"{header}{sec_hdr}{body}{footer}"
+    return full_text, page, total_pages, has_any_events
+
+
+async def build_user_history_txt(user_id: int, lang: str = "en") -> str:
+    """Exports the user's complete chronological financial ledger as a clean UTF-8 TXT statement."""
+    from database import get_user_activity_ledger, get_setting
+    from datetime import datetime, timezone
+
+    ledger = await get_user_activity_ledger(user_id, lang=lang)
+    store_name = (await get_setting("store_name", "Digital Store") or "Digital Store").strip()
+    s = _get_history_strings(lang)
+    summ = ledger["summary"]
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    lines = [
+        "=" * 56,
+        f"  {store_name} - {s['title']}",
+        f"  User ID: {user_id} | Generated: {now_str}",
+        "=" * 56,
+        f"{s['balance']}: ${ledger['balance']:.2f} USD",
+        f"{s['deposited']}: +${summ['total_deposited']:.2f} USD ({summ['deposit_count']})",
+        f"{s['spent']}: -${summ['total_spent']:.2f} USD ({summ['order_batches_count']})",
+    ]
+    if summ["reserved_preorders"] > 0:
+        lines.append(f"{s['reserved']}: -${summ['reserved_preorders']:.2f} USD ({summ['preorder_count']})")
+    if summ["referral_earned"] > 0:
+        lines.append(f"{s['referral']}: +${summ['referral_earned']:.2f} USD")
+    if abs(summ["admin_net"]) >= 0.005:
+        sign = "+" if summ["admin_net"] > 0 else "-"
+        lines.append(f"{s['admin_net']}: {sign}${abs(summ['admin_net']):.2f} USD")
+    lines.append("-" * 56)
+
+    if not ledger["events"]:
+        lines.append(s["empty_all"])
+    else:
+        for idx, ev in enumerate(ledger["events"], 1):
+            kind = ev.get("kind", "")
+            amt = float(ev.get("amount") or 0.0)
+            ts = str(ev.get("created_at") or "")[:16]
+            ref_id = str(ev.get("ref_id") or "").strip()
+            title = str(ev.get("title") or "").strip()
+            pm_label = format_payment_method_label(ev.get("payment_method", ""), lang)
+
+            if kind == "deposit":
+                sign_amt, desc = f"+${abs(amt):.2f}", f"[COMPLETED] {s['deposit']} ({pm_label})"
+            elif kind == "deposit_pending":
+                sign_amt, desc = f" ${abs(amt):.2f}", f"[PENDING] {s['deposit_pending']} ({pm_label})"
+            elif kind == "deposit_rejected":
+                sign_amt, desc = f" ${abs(amt):.2f}", f"[REJECTED] {s['deposit_rejected']} ({pm_label})"
+            elif kind == "purchase":
+                sign_amt, desc = f"-${abs(amt):.2f}", f"{s['purchase']}: {title}"
+            elif kind == "preorder_active":
+                sign_amt, desc = f"-${abs(amt):.2f}", f"{s['preorder_active']}: {title}"
+            elif kind == "preorder_hold":
+                sign_amt, desc = f"-${abs(amt):.2f}", f"{s['preorder_hold']}: {title}"
+            elif kind == "preorder_refund":
+                sign_amt, desc = f"+${abs(amt):.2f}", f"{s['preorder_refund']}: {title}"
+            elif kind == "referral_bonus":
+                sign_amt, desc = f"+${abs(amt):.2f}", f"{s['referral_bonus']} ({title})" if title else s["referral_bonus"]
+            elif kind == "admin_add":
+                sign_amt, desc = f"+${abs(amt):.2f}", s["admin_add"]
+            elif kind == "admin_deduct":
+                sign_amt, desc = f"-${abs(amt):.2f}", s["admin_deduct"]
+            else:
+                sign_amt = f"+${abs(amt):.2f}" if amt >= 0 else f"-${abs(amt):.2f}"
+                desc = title or kind
+
+            ref_part = f" | Ref: {ref_id}" if ref_id else ""
+            lines.append(f"{idx:03d}. [{ts}] {sign_amt:>9} | {desc}{ref_part}")
+
+    lines.append("=" * 56)
+    return "\n".join(lines) + "\n"
+
 

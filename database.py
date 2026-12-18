@@ -25,6 +25,7 @@ DEFAULT_BUTTON_EMOJIS = {
     'orders': '6024106569430472546',        # 📦 3D Package Box (SfSymbols)
     'preorders': '5807879906951960923',     # ⏳ Hourglass (SfSymbols)
     'charge': '6030443364178992166',        # 👛 Wallet (SfSymbols)
+    'history': '6021454607513819417',       # 📜 Document Scroll / Ledger (SfSymbols)
     'referral': '6021344879689341042',      # 🔗 Chain Link (SfSymbols)
     'support': '6023911174188308145',       # 🎧 Support Headset (SfSymbols)
     'language': '6021458653373013164',      # 🌍 World Globe (SfSymbols)
@@ -339,6 +340,24 @@ async def db_init():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         """)
+
+        # Wallet Transactions / Activity Ledger Table (admin adjustments, referral bonuses, pre-order refunds)
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS wallet_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            tx_type TEXT NOT NULL,
+            amount REAL NOT NULL,
+            balance_after REAL,
+            description TEXT,
+            ref_id TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(user_id) REFERENCES users(user_id) ON DELETE CASCADE
+        );
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_wallet_tx_user ON wallet_transactions(user_id, created_at DESC);"
+        )
         
         # Seed settings if they don't exist
         default_settings = {
@@ -380,6 +399,7 @@ async def db_init():
             'btn_emoji_orders': DEFAULT_BUTTON_EMOJIS['orders'],
             'btn_emoji_preorders': DEFAULT_BUTTON_EMOJIS['preorders'],
             'btn_emoji_charge': DEFAULT_BUTTON_EMOJIS['charge'],
+            'btn_emoji_history': DEFAULT_BUTTON_EMOJIS['history'],
             'btn_emoji_referral': DEFAULT_BUTTON_EMOJIS['referral'],
             'btn_emoji_support': DEFAULT_BUTTON_EMOJIS['support'],
             'btn_emoji_language': DEFAULT_BUTTON_EMOJIS['language'],
@@ -490,7 +510,7 @@ async def get_button_emojis():
     result = dict(DEFAULT_BUTTON_EMOJIS)
     keys = [
         'btn_emoji_shop', 'btn_emoji_web_checkout', 'btn_emoji_orders',
-        'btn_emoji_charge', 'btn_emoji_referral', 'btn_emoji_support',
+        'btn_emoji_charge', 'btn_emoji_history', 'btn_emoji_referral', 'btn_emoji_support',
         'btn_emoji_language', 'btn_emoji_admin', 'btn_emoji_preorders',
         'btn_emoji_reseller_api'
     ]
@@ -635,6 +655,65 @@ async def set_user_balance(user_id, amount):
         await db.execute("UPDATE users SET balance = ? WHERE user_id = ?;", (amount, user_id))
         await db.commit()
 
+
+async def _insert_wallet_tx(
+    db,
+    user_id: int,
+    tx_type: str,
+    amount: float,
+    description: str = "",
+    balance_after: Optional[float] = None,
+    ref_id: Optional[str] = None,
+    created_at: Optional[str] = None,
+):
+    """Inserts a wallet activity ledger row inside an active DB connection."""
+    try:
+        amt = round(float(amount), 2)
+    except (TypeError, ValueError):
+        return
+    if abs(amt) < 0.005:
+        return
+    bal_val = round(float(balance_after), 2) if balance_after is not None else None
+    desc_str = str(description or "")[:240]
+    ref_str = str(ref_id)[:64] if ref_id is not None else None
+    if created_at:
+        await db.execute(
+            """INSERT INTO wallet_transactions (user_id, tx_type, amount, balance_after, description, ref_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?);""",
+            (user_id, tx_type, amt, bal_val, desc_str, ref_str, str(created_at)),
+        )
+    else:
+        await db.execute(
+            """INSERT INTO wallet_transactions (user_id, tx_type, amount, balance_after, description, ref_id)
+               VALUES (?, ?, ?, ?, ?, ?);""",
+            (user_id, tx_type, amt, bal_val, desc_str, ref_str),
+        )
+
+
+async def log_wallet_transaction(
+    user_id: int,
+    tx_type: str,
+    amount: float,
+    description: str = "",
+    balance_after: Optional[float] = None,
+    ref_id: Optional[str] = None,
+    created_at: Optional[str] = None,
+):
+    """Standalone helper to persist a wallet ledger event (admin adjustment, bonus, refund)."""
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        await _insert_wallet_tx(
+            db,
+            user_id=user_id,
+            tx_type=tx_type,
+            amount=amount,
+            description=description,
+            balance_after=balance_after,
+            ref_id=ref_id,
+            created_at=created_at,
+        )
+        await db.commit()
+
 async def get_users_with_balance():
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
@@ -689,6 +768,16 @@ async def cancel_all_pre_orders_for_product(product_id, bot=None, reason="price_
             
             # Refund user balance
             await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?;", (refund_amount, po_user_id))
+            po_qty = int(po_dict.get('quantity') or 1)
+            po_desc = f"{prod_name} (x{po_qty})" if po_qty > 1 else prod_name
+            await _insert_wallet_tx(
+                db, po_user_id, "preorder_hold", -float(refund_amount),
+                description=po_desc, ref_id=f"PO#{po_id}", created_at=po_dict.get('created_at')
+            )
+            await _insert_wallet_tx(
+                db, po_user_id, "preorder_refund", float(refund_amount),
+                description=po_desc, ref_id=f"PO#{po_id}"
+            )
             # Delete pre-order
             await db.execute("DELETE FROM pre_orders WHERE id = ?;", (po_id,))
             await db.commit()
@@ -2194,6 +2283,10 @@ async def check_and_award_referral(user_id):
             (fixed_bonus, fixed_bonus, ref_by_id)
         )
         await db.execute("UPDATE users SET referral_bonus_paid = 1 WHERE user_id = ?;", (user_id,))
+        await _insert_wallet_tx(
+            db, ref_by_id, "referral_bonus", fixed_bonus,
+            description=str(referee_name or "User"), ref_id=f"REF_{user_id}"
+        )
         await db.commit()
         
         # 4. Notify referrer via bot if possible
@@ -2272,15 +2365,33 @@ async def cancel_pre_order(pre_order_id, user_id):
         db.row_factory = aiosqlite.Row
         
         # 1. Fetch pre-order details
-        async with db.execute("SELECT * FROM pre_orders WHERE id = ? AND user_id = ?;", (pre_order_id, user_id)) as cursor:
+        async with db.execute(
+            """SELECT po.*, p.name_en, p.name_ar
+               FROM pre_orders po
+               LEFT JOIN products p ON po.product_id = p.id
+               WHERE po.id = ? AND po.user_id = ?;""",
+            (pre_order_id, user_id)
+        ) as cursor:
             pre_order = await cursor.fetchone()
             if not pre_order:
                 raise Exception("Pre-order not found")
                 
         price_paid = pre_order['price_paid']
+        po_dict = dict(pre_order)
+        po_qty = int(po_dict.get('quantity') or 1)
+        prod_name = po_dict.get('name_en') or po_dict.get('name_ar') or f"Product #{po_dict.get('product_id')}"
+        po_desc = f"{prod_name} (x{po_qty})" if po_qty > 1 else prod_name
         
         # 2. Refund balance and delete pre-order
         await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?;", (price_paid, user_id))
+        await _insert_wallet_tx(
+            db, user_id, "preorder_hold", -float(price_paid),
+            description=po_desc, ref_id=f"PO#{pre_order_id}", created_at=po_dict.get('created_at')
+        )
+        await _insert_wallet_tx(
+            db, user_id, "preorder_refund", float(price_paid),
+            description=po_desc, ref_id=f"PO#{pre_order_id}"
+        )
         await db.execute("DELETE FROM pre_orders WHERE id = ?;", (pre_order_id,))
         await db.commit()
         return price_paid
@@ -2606,16 +2717,34 @@ async def cancel_pre_order_by_admin(pre_order_id):
     """
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM pre_orders WHERE id = ?;", (pre_order_id,)) as cursor:
+        async with db.execute(
+            """SELECT po.*, p.name_en, p.name_ar
+               FROM pre_orders po
+               LEFT JOIN products p ON po.product_id = p.id
+               WHERE po.id = ?;""",
+            (pre_order_id,)
+        ) as cursor:
             po = await cursor.fetchone()
             if not po:
                 raise Exception("Pre-order not found")
                 
         user_id = po['user_id']
         price_paid = po['price_paid']
+        po_dict = dict(po)
+        po_qty = int(po_dict.get('quantity') or 1)
+        prod_name = po_dict.get('name_en') or po_dict.get('name_ar') or f"Product #{po_dict.get('product_id')}"
+        po_desc = f"{prod_name} (x{po_qty})" if po_qty > 1 else prod_name
         
         # Refund user balance
         await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?;", (price_paid, user_id))
+        await _insert_wallet_tx(
+            db, user_id, "preorder_hold", -float(price_paid),
+            description=po_desc, ref_id=f"PO#{pre_order_id}", created_at=po_dict.get('created_at')
+        )
+        await _insert_wallet_tx(
+            db, user_id, "preorder_refund", float(price_paid),
+            description=po_desc, ref_id=f"PO#{pre_order_id}"
+        )
         await db.execute("DELETE FROM pre_orders WHERE id = ?;", (pre_order_id,))
         await db.commit()
         return user_id, price_paid
@@ -3702,5 +3831,275 @@ async def start_provider_sync_loop(bot):
         except Exception as e:
             sync_logger.error(f"Error in provider auto sync loop: {e}")
         await asyncio.sleep(180)
+
+
+def _normalize_ledger_ts(raw_ts) -> str:
+    """Normalizes SQLite / ISO timestamps to 'YYYY-MM-DD HH:MM:SS' for accurate sorting."""
+    if not raw_ts:
+        return "1970-01-01 00:00:00"
+    s = str(raw_ts).strip().replace("T", " ")
+    if "." in s:
+        s = s.split(".", 1)[0]
+    if s.endswith("Z"):
+        s = s[:-1]
+    if "+" in s[10:]:
+        s = s[:10] + s[10:].split("+", 1)[0]
+    return s[:19]
+
+
+async def get_user_activity_ledger(user_id: int, lang: str = 'en') -> Dict[str, Any]:
+    """
+    Aggregates a user's complete financial activity ledger across:
+    - payments (completed, pending, rejected deposits)
+    - orders (grouped by purchase batch so bulk orders appear cleanly as one entry)
+    - pre_orders (active reserved pre-orders)
+    - wallet_transactions (admin adjustments, referral bonuses, cancelled pre-order refunds)
+    Returns {'balance', 'summary', 'events'} sorted newest-first with zero double-counting.
+    """
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute(
+            "SELECT balance, referral_balance_earned FROM users WHERE user_id = ?;",
+            (user_id,),
+        ) as cur:
+            u_row = await cur.fetchone()
+            balance = float(u_row["balance"] or 0.0) if u_row else 0.0
+            ref_earned_user = float(u_row["referral_balance_earned"] or 0.0) if u_row else 0.0
+
+        events: List[Dict[str, Any]] = []
+        total_deposited = 0.0
+        deposit_count = 0
+        pending_deposits_count = 0
+        total_spent = 0.0
+        order_batches_count = 0
+        order_items_count = 0
+        reserved_preorders = 0.0
+        preorder_count = 0
+        admin_added = 0.0
+        admin_deducted = 0.0
+        referral_tx_total = 0.0
+
+        # 1. Deposits (payments table)
+        async with db.execute(
+            """SELECT id, amount, payment_method, status, transaction_id, created_at
+               FROM payments
+               WHERE user_id = ?
+               ORDER BY created_at DESC, id DESC;""",
+            (user_id,),
+        ) as cur:
+            pay_rows = await cur.fetchall()
+
+        for r in pay_rows:
+            amt = round(float(r["amount"] or 0.0), 2)
+            status = str(r["status"] or "pending").lower()
+            ts_norm = _normalize_ledger_ts(r["created_at"])
+            pm = str(r["payment_method"] or "")
+            tx_id = str(r["transaction_id"] or f"P{r['id']}")
+
+            if status == "completed":
+                total_deposited += amt
+                deposit_count += 1
+                events.append({
+                    "kind": "deposit",
+                    "amount": amt,
+                    "payment_method": pm,
+                    "title": "",
+                    "ref_id": tx_id,
+                    "created_at": ts_norm,
+                    "sort_key": (ts_norm, 3, int(r["id"])),
+                    "in_all": True,
+                    "in_deposits": True,
+                    "in_purchases": False,
+                })
+            elif status == "pending":
+                pending_deposits_count += 1
+                events.append({
+                    "kind": "deposit_pending",
+                    "amount": amt,
+                    "payment_method": pm,
+                    "title": "",
+                    "ref_id": tx_id,
+                    "created_at": ts_norm,
+                    "sort_key": (ts_norm, 2, int(r["id"])),
+                    "in_all": False,
+                    "in_deposits": True,
+                    "in_purchases": False,
+                })
+            else:
+                events.append({
+                    "kind": "deposit_rejected",
+                    "amount": amt,
+                    "payment_method": pm,
+                    "title": "",
+                    "ref_id": tx_id,
+                    "created_at": ts_norm,
+                    "sort_key": (ts_norm, 1, int(r["id"])),
+                    "in_all": False,
+                    "in_deposits": True,
+                    "in_purchases": False,
+                })
+
+        # 2. Purchases (orders table, grouped per purchase batch)
+        async with db.execute(
+            """SELECT
+                   MIN(id) AS order_id,
+                   product_id,
+                   product_name_ar,
+                   product_name_en,
+                   product_name_ru,
+                   COUNT(*) AS qty,
+                   ROUND(SUM(price_paid), 2) AS total_paid,
+                   purchased_at,
+                   COALESCE(client_order_id, '') AS client_order_id
+               FROM orders
+               WHERE user_id = ?
+               GROUP BY purchased_at, product_id, COALESCE(client_order_id, ''), price_paid
+               ORDER BY purchased_at DESC, MIN(id) DESC;""",
+            (user_id,),
+        ) as cur:
+            order_rows = await cur.fetchall()
+
+        name_col = f"product_name_{lang}" if lang in ("ar", "en", "ru") else "product_name_en"
+        for r in order_rows:
+            rd = dict(r)
+            qty = int(rd.get("qty") or 1)
+            paid = round(float(rd.get("total_paid") or 0.0), 2)
+            total_spent += paid
+            order_batches_count += 1
+            order_items_count += qty
+            prod_name = (
+                rd.get(name_col)
+                or rd.get("product_name_en")
+                or rd.get("product_name_ar")
+                or f"Product #{rd.get('product_id')}"
+            )
+            prod_name = " ".join(str(prod_name).split())
+            title = f"{prod_name} (x{qty})" if qty > 1 else prod_name
+            ts_norm = _normalize_ledger_ts(rd.get("purchased_at"))
+            client_oid = str(rd.get("client_order_id") or "").strip()
+            ref_id = f"#{rd['order_id']}" + (" · API" if client_oid else "")
+            events.append({
+                "kind": "purchase",
+                "amount": -paid,
+                "payment_method": "",
+                "title": title,
+                "qty": qty,
+                "ref_id": ref_id,
+                "created_at": ts_norm,
+                "sort_key": (ts_norm, 4, int(rd["order_id"])),
+                "in_all": True,
+                "in_deposits": False,
+                "in_purchases": True,
+            })
+
+        # 3. Active Pre-orders (currently reserved funds)
+        async with db.execute(
+            """SELECT po.id, po.product_id, po.quantity, po.price_paid, po.created_at,
+                      p.name_ar, p.name_en, p.name_ru
+               FROM pre_orders po
+               LEFT JOIN products p ON po.product_id = p.id
+               WHERE po.user_id = ?
+               ORDER BY po.created_at DESC, po.id DESC;""",
+            (user_id,),
+        ) as cur:
+            po_rows = await cur.fetchall()
+
+        po_name_col = f"name_{lang}" if lang in ("ar", "en", "ru") else "name_en"
+        for r in po_rows:
+            rd = dict(r)
+            qty = int(rd.get("quantity") or 1)
+            paid = round(float(rd.get("price_paid") or 0.0), 2)
+            reserved_preorders += paid
+            preorder_count += 1
+            prod_name = (
+                rd.get(po_name_col)
+                or rd.get("name_en")
+                or rd.get("name_ar")
+                or f"Product #{rd.get('product_id')}"
+            )
+            prod_name = " ".join(str(prod_name).split())
+            title = f"{prod_name} (x{qty})" if qty > 1 else prod_name
+            ts_norm = _normalize_ledger_ts(rd.get("created_at"))
+            events.append({
+                "kind": "preorder_active",
+                "amount": -paid,
+                "payment_method": "",
+                "title": title,
+                "qty": qty,
+                "ref_id": f"PO#{rd['id']}",
+                "created_at": ts_norm,
+                "sort_key": (ts_norm, 5, int(rd["id"])),
+                "in_all": True,
+                "in_deposits": False,
+                "in_purchases": True,
+            })
+
+        # 4. Wallet Transactions (admin balance edits, referral bonuses, cancelled pre-order refunds)
+        try:
+            async with db.execute(
+                """SELECT id, tx_type, amount, balance_after, description, ref_id, created_at
+                   FROM wallet_transactions
+                   WHERE user_id = ?
+                   ORDER BY created_at DESC, id DESC;""",
+                (user_id,),
+            ) as cur:
+                w_rows = await cur.fetchall()
+        except Exception:
+            w_rows = []
+
+        for r in w_rows:
+            rd = dict(r)
+            tx_type = str(rd.get("tx_type") or "")
+            amt = round(float(rd.get("amount") or 0.0), 2)
+            ts_norm = _normalize_ledger_ts(rd.get("created_at"))
+            desc = " ".join(str(rd.get("description") or "").split())
+            ref_id = str(rd.get("ref_id") or "")
+
+            if tx_type == "admin_add":
+                admin_added += abs(amt)
+            elif tx_type == "admin_deduct":
+                admin_deducted += abs(amt)
+            elif tx_type == "referral_bonus":
+                referral_tx_total += abs(amt)
+
+            is_credit = amt >= 0
+            # Order refund after hold when timestamps tie (priority 6 > 5)
+            tie_prio = 6 if tx_type == "preorder_refund" else 5
+            events.append({
+                "kind": tx_type,
+                "amount": amt,
+                "payment_method": "",
+                "title": desc,
+                "ref_id": ref_id,
+                "created_at": ts_norm,
+                "sort_key": (ts_norm, tie_prio, int(rd["id"])),
+                "in_all": True,
+                "in_deposits": is_credit,
+                "in_purchases": not is_credit,
+            })
+
+    events.sort(key=lambda e: e["sort_key"], reverse=True)
+
+    return {
+        "balance": round(balance, 2),
+        "summary": {
+            "total_deposited": round(total_deposited, 2),
+            "deposit_count": deposit_count,
+            "pending_deposits_count": pending_deposits_count,
+            "total_spent": round(total_spent, 2),
+            "order_batches_count": order_batches_count,
+            "order_items_count": order_items_count,
+            "reserved_preorders": round(reserved_preorders, 2),
+            "preorder_count": preorder_count,
+            "referral_earned": round(max(ref_earned_user, referral_tx_total), 2),
+            "admin_added": round(admin_added, 2),
+            "admin_deducted": round(admin_deducted, 2),
+            "admin_net": round(admin_added - admin_deducted, 2),
+        },
+        "events": events,
+    }
+
 
 
