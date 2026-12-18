@@ -1357,6 +1357,127 @@ async def build_welcome_text(user_id: int, first_name: str, lang: str = "en", db
     )
 
 
+async def build_referral_message(user_id: int, bot_username: str, lang: str = "en", db_user=None):
+    """
+    Builds the sleek HTML Referral System card with live-verified SF Symbols custom emojis,
+    copyable referral link inside a <blockquote>, and 1-click Share + Inline Product Share buttons.
+    Returns (html_text, reply_markup).
+    """
+    from urllib.parse import quote as _url_quote
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    from database import get_user, get_referral_count, get_setting
+    import keyboards
+
+    if db_user is None:
+        db_user = await get_user(user_id)
+
+    ref_code = (db_user["referral_code"] if db_user else "") or ""
+    ref_count = await get_referral_count(user_id)
+    ref_earned = float((db_user["referral_balance_earned"] if db_user else 0.0) or 0.0)
+    bonus_raw = (await get_setting("referral_bonus_percent", "10") or "10").strip()
+    try:
+        bonus_fmt = f"{float(bonus_raw):.2f}"
+    except (TypeError, ValueError):
+        bonus_fmt = bonus_raw
+    store_name = (await get_setting("store_name", "Digital Store") or "Digital Store").strip()
+    custom_on = (await get_setting("custom_emojis_enabled", "1")) != "0"
+
+    ref_link = f"https://t.me/{bot_username}?start=ref_{ref_code}" if bot_username else f"ref_{ref_code}"
+    safe_link = html.escape(ref_link)
+
+    e_link = _render_tg_emoji("6021344879689341042", "🔗", custom_on)    # SF#223 Chain Link
+    e_gift = _render_tg_emoji("6023826881160157558", "🎁", custom_on)    # SF#254 Gift Box
+    e_refs = _render_tg_emoji("6021690418398239007", "👥", custom_on)    # SF#340 People
+    e_wallet = _render_tg_emoji("6030443364178992166", "👛", custom_on)  # SF#699 Wallet
+    e_sparkle = _render_tg_emoji("6021425109678429764", "✨", custom_on) # SF#454 Sparkle
+
+    if lang == "ar":
+        msg_html = (
+            f"{e_link} <b>نظام الإحالات والمكافآت</b>\n"
+            f"{e_sparkle} <i>ادعُ أصدقاءك واربح رصيداً فورياً</i>\n"
+            f"────────────────────\n\n"
+            f"{e_gift} شارك رابط الإحالة الخاص بك واحصل على مكافأة ثابتة بقيمة "
+            f"<code>${bonus_fmt} USD</code> في محفظتك فور إتمام صديقك لأول عملية شراء!\n\n"
+            f"<blockquote>"
+            f"{e_refs} <b>عدد إحالاتك:</b> <code>{ref_count}</code>\n"
+            f"{e_wallet} <b>إجمالي الأرباح:</b> <code>${ref_earned:.2f} USD</code>"
+            f"</blockquote>\n\n"
+            f"<blockquote>"
+            f"{e_link} <b>رابط الإحالة الخاص بك</b> <i>(اضغط للنسخ)</i>:\n"
+            f"<code>{safe_link}</code>"
+            f"</blockquote>"
+        )
+        share_text = f"🛍️ جرّب {store_name} — اشتراكات ومنتجات رقمية بتسليم فوري 24/7!"
+        btn_share = "📤 مشاركة رابط الإحالة"
+        btn_inline = "🛍️ مشاركة منتج في أي محادثة"
+    elif lang == "ru":
+        msg_html = (
+            f"{e_link} <b>Реферальная система</b>\n"
+            f"{e_sparkle} <i>Приглашайте друзей и зарабатывайте</i>\n"
+            f"────────────────────\n\n"
+            f"{e_gift} Поделитесь своей ссылкой и получите фиксированный бонус "
+            f"<code>${bonus_fmt} USD</code> на баланс сразу после первой покупки друга!\n\n"
+            f"<blockquote>"
+            f"{e_refs} <b>Ваши рефералы:</b> <code>{ref_count}</code>\n"
+            f"{e_wallet} <b>Всего заработано:</b> <code>${ref_earned:.2f} USD</code>"
+            f"</blockquote>\n\n"
+            f"<blockquote>"
+            f"{e_link} <b>Ваша ссылка</b> <i>(нажмите, чтобы скопировать)</i>:\n"
+            f"<code>{safe_link}</code>"
+            f"</blockquote>"
+        )
+        share_text = f"🛍️ Открой {store_name} — цифровые товары с мгновенной автодоставкой 24/7!"
+        btn_share = "📤 Поделиться ссылкой"
+        btn_inline = "🛍️ Поделиться товаром в чате"
+    elif lang == "pt":
+        msg_html = (
+            f"{e_link} <b>Sistema de Indicação</b>\n"
+            f"{e_sparkle} <i>Convide amigos e ganhe saldo</i>\n"
+            f"────────────────────\n\n"
+            f"{e_gift} Compartilhe o seu link e receba uma recompensa fixa de "
+            f"<code>${bonus_fmt} USD</code> assim que seu amigo fizer a primeira compra!\n\n"
+            f"<blockquote>"
+            f"{e_refs} <b>Seus Convidados:</b> <code>{ref_count}</code>\n"
+            f"{e_wallet} <b>Total Ganho:</b> <code>${ref_earned:.2f} USD</code>"
+            f"</blockquote>\n\n"
+            f"<blockquote>"
+            f"{e_link} <b>Seu Link</b> <i>(toque para copiar)</i>:\n"
+            f"<code>{safe_link}</code>"
+            f"</blockquote>"
+        )
+        share_text = f"🛍️ Confira {store_name} — produtos digitais com entrega automática 24/7!"
+        btn_share = "📤 Compartilhar Link"
+        btn_inline = "🛍️ Compartilhar Produto no Chat"
+    else:
+        msg_html = (
+            f"{e_link} <b>Referral System</b>\n"
+            f"{e_sparkle} <i>Invite friends &amp; earn instant wallet credit</i>\n"
+            f"────────────────────\n\n"
+            f"{e_gift} Share your referral link and receive a fixed reward of "
+            f"<code>${bonus_fmt} USD</code> in your balance once your invited friend makes their first purchase!\n\n"
+            f"<blockquote>"
+            f"{e_refs} <b>Your Referrals:</b> <code>{ref_count}</code>\n"
+            f"{e_wallet} <b>Total Earned:</b> <code>${ref_earned:.2f} USD</code>"
+            f"</blockquote>\n\n"
+            f"<blockquote>"
+            f"{e_link} <b>Your Link</b> <i>(tap to copy)</i>:\n"
+            f"<code>{safe_link}</code>"
+            f"</blockquote>"
+        )
+        share_text = f"🛍️ Check out {store_name} — instant 24/7 digital products & subscriptions!"
+        btn_share = "📤 Share Referral Link"
+        btn_inline = "🛍️ Share Products in Any Chat"
+
+    rows = []
+    if bot_username:
+        share_url = f"https://t.me/share/url?url={_url_quote(ref_link, safe='')}&text={_url_quote(share_text, safe='')}"
+        rows.append([keyboards.make_ui_inline_button(btn_share, "share", url=share_url, style="success")])
+        rows.append([keyboards.make_ui_inline_button(btn_inline, "shop", switch_inline_query="", style="primary")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    return msg_html, kb
+
+
 def format_payment_method_label(payment_method: str, lang: str = "en") -> str:
     """Converts internal DB payment_method identifiers into clean human-readable labels."""
     pm = str(payment_method or "").strip()

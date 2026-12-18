@@ -76,7 +76,7 @@ async def _apply_user_effective_prices(products, user_id):
         updated.append(p_dict)
     return updated
 
-async def show_products_list(message_or_callback, lang='en', category_id=None):
+async def show_products_list(message_or_callback, lang='en', category_id=None, page: int = 0):
     from database import get_categories, get_uncategorized_products, get_all_stock_counts
     user_id = message_or_callback.from_user.id if hasattr(message_or_callback, 'from_user') and message_or_callback.from_user else None
     
@@ -98,7 +98,7 @@ async def show_products_list(message_or_callback, lang='en', category_id=None):
                 kb = keyboards.get_products_keyboard([], {}, lang, category_id=category_id)
             else:
                 text = get_text('shop_title', lang)
-                kb = keyboards.get_products_keyboard(products, stock_counts, lang, category_id=category_id)
+                kb = keyboards.get_products_keyboard(products, stock_counts, lang, category_id=category_id, page=page)
     elif grouping_enabled == "1":
         categories = await get_categories()
         standalone_products = await get_uncategorized_products()
@@ -108,7 +108,7 @@ async def show_products_list(message_or_callback, lang='en', category_id=None):
             if hide_oos:
                 standalone_products = [p for p in standalone_products if stock_counts.get(p['id'], 0) > 0]
             text = get_text('shop_title', lang)
-            kb = keyboards.get_shop_home_keyboard(categories, standalone_products, stock_counts, lang)
+            kb = keyboards.get_shop_home_keyboard(categories, standalone_products, stock_counts, lang, page=page)
         else:
             products = await get_products()
             if not products:
@@ -124,7 +124,7 @@ async def show_products_list(message_or_callback, lang='en', category_id=None):
                     kb = keyboards.get_products_keyboard([], {}, lang)
                 else:
                     text = get_text('shop_title', lang)
-                    kb = keyboards.get_products_keyboard(products, stock_counts, lang)
+                    kb = keyboards.get_products_keyboard(products, stock_counts, lang, page=page)
     else:
         products = await get_products()
         if not products:
@@ -140,7 +140,7 @@ async def show_products_list(message_or_callback, lang='en', category_id=None):
                 kb = keyboards.get_products_keyboard([], {}, lang)
             else:
                 text = get_text('shop_title', lang)
-                kb = keyboards.get_products_keyboard(products, stock_counts, lang)
+                kb = keyboards.get_products_keyboard(products, stock_counts, lang, page=page)
     
     if isinstance(message_or_callback, CallbackQuery):
         from aiogram.exceptions import TelegramBadRequest
@@ -162,6 +162,43 @@ async def cmd_shop(message: Message, lang='en'):
 async def cb_shop_list(callback: CallbackQuery, lang='en'):
     await show_products_list(callback, lang)
     await callback.answer()
+
+@router.callback_query(F.data.startswith("shop_pg_"))
+async def cb_shop_page(callback: CallbackQuery, lang='en'):
+    try:
+        parts = callback.data.split("_")
+        # format: shop_pg_<all|cat_id>_<page>
+        cat_token = parts[2] if len(parts) > 2 else "all"
+        page = max(0, int(parts[3])) if len(parts) > 3 else 0
+        cat_id = None if cat_token == "all" else int(cat_token)
+        await show_products_list(callback, lang=lang, category_id=cat_id, page=page)
+    except Exception as e:
+        logger.error(f"Error in cb_shop_page: {e}")
+    finally:
+        try:
+            await callback.answer()
+        except Exception:
+            pass
+
+@router.callback_query(F.data.startswith("shop_home_pg_"))
+async def cb_shop_home_page(callback: CallbackQuery, lang='en'):
+    try:
+        page = max(0, int(callback.data.replace("shop_home_pg_", "")))
+        await show_products_list(callback, lang=lang, category_id=None, page=page)
+    except Exception as e:
+        logger.error(f"Error in cb_shop_home_page: {e}")
+    finally:
+        try:
+            await callback.answer()
+        except Exception:
+            pass
+
+@router.callback_query(F.data.in_(["shop_noop", "ignore"]))
+async def cb_shop_noop(callback: CallbackQuery):
+    try:
+        await callback.answer()
+    except Exception:
+        pass
 
 @router.callback_query(F.data.startswith("cat_view_"))
 async def cb_cat_view(callback: CallbackQuery, lang='en'):

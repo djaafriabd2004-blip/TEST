@@ -150,26 +150,18 @@ async def process_set_lang(callback: CallbackQuery, is_admin=False):
 @router.message(F.text.in_(get_button_variants('btn_referral')))
 async def show_referral_menu(message: Message, bot: Bot, db_user, lang='en'):
     user_id = message.from_user.id
-    ref_code = db_user['referral_code']
-    ref_count = await get_referral_count(user_id)
-    ref_earned = db_user['referral_balance_earned']
-    
     bot_info = await bot.get_me()
-    bot_username = bot_info.username
-    ref_link = f"https://t.me/{bot_username}?start=ref_{ref_code}"
-    
-    bonus_percent = await get_setting('referral_bonus_percent', '10')
-    
-    msg_text = get_text(
-        'referral_msg',
-        lang,
-        bonus=bonus_percent,
-        count=ref_count,
-        earned=ref_earned,
-        link=ref_link
+    bot_username = bot_info.username or ""
+
+    from utils import build_referral_message, send_message_with_retry
+    msg_text, kb = await build_referral_message(user_id, bot_username, lang=lang, db_user=db_user)
+    await send_message_with_retry(
+        message.answer,
+        msg_text,
+        reply_markup=kb,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
     )
-    
-    await message.answer(msg_text, parse_mode="Markdown", disable_web_page_preview=True)
 
 @router.message(F.text.in_(get_button_variants('btn_my_orders')))
 async def show_orders_menu(message: Message, lang='en'):

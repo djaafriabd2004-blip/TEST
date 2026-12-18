@@ -403,22 +403,15 @@ async def msg_admin_manage_products(message: Message, lang='en'):
         
     products = await get_products()
     hide_oos = await get_setting("hide_out_of_stock", "0")
-    oos_status_text = get_text('status_hide_oos_on', lang) if hide_oos == "1" else get_text('status_hide_oos_off', lang)
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    builder = InlineKeyboardBuilder()
-    builder.button(text=get_text('btn_admin_add_product', lang), callback_data="admin_prod_add")
-    builder.button(text=get_text('btn_admin_reorder_products', lang), callback_data="admin_reorder_prods")
-    builder.button(text=get_text('btn_admin_manage_categories', lang), callback_data="admin_manage_categories")
-    builder.button(text=get_text('btn_admin_toggle_hide_oos', lang, status=oos_status_text), callback_data="admin_toggle_hide_oos")
-    for prod in products:
-        name = get_product_name(prod, lang)
-        builder.button(text=f"✏️ {name} (${prod['price']:.2f})", callback_data=f"admin_prod_view_{prod['id']}")
-    builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-    builder.adjust(1, 2, 1, *([1] * (len(products) + 1)))
+    kb = keyboards.get_admin_manage_products_keyboard(products, hide_oos=hide_oos, lang=lang, page=0)
+    title = get_text('admin_prod_mgmt_title', lang)
+    if len(products) > 20:
+        total_pages = (len(products) + 19) // 20
+        title += f"\n\n📦 `Total: {len(products)}` | 📄 `Page 1/{total_pages}`"
     
     await message.answer(
-        get_text('admin_prod_mgmt_title', lang),
-        reply_markup=builder.as_markup(),
+        title,
+        reply_markup=kb,
         parse_mode="Markdown"
     )
 
@@ -441,19 +434,13 @@ async def msg_admin_stock_select_prod(message: Message, state: FSMContext, lang=
         get_text('btn_admin_bulk_stock', 'ru'),
         "📦 Bulk Add Stock", "📦 إضافة ستوك جماعي", "📦 Массовое добавление"
     ]
-    action = "admin_bulk_stock" if is_bulk else "admin_add_stock"
+    action_type = "bulk" if is_bulk else "add"
     products = await get_products()
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    builder = InlineKeyboardBuilder()
-    for prod in products:
-        name = get_product_name(prod, lang)
-        builder.button(text=f"{name}", callback_data=f"admin_stk_{action.split('_')[1]}_{prod['id']}")
-    builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-    builder.adjust(1)
+    kb = keyboards.get_admin_stock_select_product_keyboard(products, action_type=action_type, lang=lang, page=0)
     
     await message.answer(
         get_text('admin_stock_select_prod_prompt', lang),
-        reply_markup=builder.as_markup(),
+        reply_markup=kb,
         parse_mode="Markdown"
     )
 
@@ -855,35 +842,37 @@ async def msg_admin_back_to_user_menu(message: Message):
 
 # --- Manage Products ---
 @router.callback_query(F.data == "admin_manage_products")
+@router.callback_query(F.data.startswith("admin_mp_pg_"))
 async def cb_admin_manage_products(callback: CallbackQuery, lang='en'):
     if not is_user_admin(callback.from_user.id):
         return
+
+    page = 0
+    if callback.data and callback.data.startswith("admin_mp_pg_"):
+        try:
+            page = max(0, int(callback.data.replace("admin_mp_pg_", "")))
+        except ValueError:
+            page = 0
         
     products = await get_products()
     hide_oos = await get_setting("hide_out_of_stock", "0")
-    oos_status_text = get_text('status_hide_oos_on', lang) if hide_oos == "1" else get_text('status_hide_oos_off', lang)
-    
-    # Inline buttons for managing products
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    builder = InlineKeyboardBuilder()
-    
-    builder.button(text=get_text('btn_admin_add_product', lang), callback_data="admin_prod_add")
-    builder.button(text=get_text('btn_admin_reorder_products', lang), callback_data="admin_reorder_prods")
-    builder.button(text=get_text('btn_admin_manage_categories', lang), callback_data="admin_manage_categories")
-    builder.button(text=get_text('btn_admin_toggle_hide_oos', lang, status=oos_status_text), callback_data="admin_toggle_hide_oos")
-    
-    for prod in products:
-        name = get_product_name(prod, lang)
-        builder.button(text=f"✏️ {name} (${prod['price']:.2f})", callback_data=f"admin_prod_view_{prod['id']}")
-        
-    builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-    builder.adjust(1, 2, 1, *([1] * (len(products) + 1)))
-    
-    await callback.message.edit_text(
-        get_text('admin_prod_mgmt_title', lang),
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
+    total_pages = max(1, (len(products) + 19) // 20)
+    page = max(0, min(page, total_pages - 1))
+    kb = keyboards.get_admin_manage_products_keyboard(products, hide_oos=hide_oos, lang=lang, page=page)
+    title = get_text('admin_prod_mgmt_title', lang)
+    if len(products) > 20:
+        title += f"\n\n📦 `Total: {len(products)}` | 📄 `Page {page + 1}/{total_pages}`"
+
+    from aiogram.exceptions import TelegramBadRequest
+    try:
+        await callback.message.edit_text(
+            title,
+            reply_markup=kb,
+            parse_mode="Markdown"
+        )
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
     await callback.answer()
 
 @router.callback_query(F.data == "admin_toggle_hide_oos")
@@ -1585,19 +1574,31 @@ async def finalize_edit_product_pricing(message_or_msg, state: FSMContext, min_p
 
 # --- Admin Reordering Handlers ---
 @router.callback_query(F.data == "admin_reorder_prods")
+@router.callback_query(F.data.startswith("admin_reord_pg_"))
 async def cb_admin_reorder_products(callback: CallbackQuery, lang='en'):
     if not is_user_admin(callback.from_user.id):
         return
+    page = 0
+    if callback.data and callback.data.startswith("admin_reord_pg_"):
+        try:
+            page = max(0, int(callback.data.replace("admin_reord_pg_", "")))
+        except ValueError:
+            page = 0
     products = await get_products()
     if not products:
         await callback.answer(get_text('shop_empty', lang), show_alert=True)
         return
-    kb = keyboards.get_admin_reorder_keyboard(products, lang)
-    await callback.message.edit_text(
-        get_text('admin_reorder_title', lang),
-        reply_markup=kb,
-        parse_mode="Markdown"
-    )
+    kb = keyboards.get_admin_reorder_keyboard(products, lang, page=page)
+    from aiogram.exceptions import TelegramBadRequest
+    try:
+        await callback.message.edit_text(
+            get_text('admin_reorder_title', lang),
+            reply_markup=kb,
+            parse_mode="Markdown"
+        )
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
     await callback.answer()
 
 @router.callback_query(F.data.startswith("admin_reord_sel_"))
@@ -1933,25 +1934,34 @@ async def cb_admin_set_pcat(callback: CallbackQuery, lang='en'):
 
 # --- Stock Settings ---
 @router.callback_query(F.data.in_(["admin_add_stock", "admin_bulk_stock"]))
+@router.callback_query(F.data.startswith("admin_stkpg_"))
 async def cb_admin_stock_select_prod(callback: CallbackQuery, state: FSMContext, lang='en'):
-    action = callback.data
+    if not is_user_admin(callback.from_user.id):
+        return
+    page = 0
+    if callback.data.startswith("admin_stkpg_"):
+        parts = callback.data.split("_")
+        action_type = parts[2] if len(parts) > 2 else "add"
+        try:
+            page = max(0, int(parts[3])) if len(parts) > 3 else 0
+        except ValueError:
+            page = 0
+    else:
+        action_type = "bulk" if callback.data == "admin_bulk_stock" else "add"
+
     products = await get_products()
+    kb = keyboards.get_admin_stock_select_product_keyboard(products, action_type=action_type, lang=lang, page=page)
     
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    builder = InlineKeyboardBuilder()
-    
-    for prod in products:
-        name = get_product_name(prod, lang)
-        builder.button(text=f"{name}", callback_data=f"admin_stk_{action.split('_')[1]}_{prod['id']}")
-        
-    builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-    builder.adjust(1)
-    
-    await callback.message.edit_text(
-        get_text('admin_stock_select_prod_prompt', lang),
-        reply_markup=builder.as_markup(),
-        parse_mode="Markdown"
-    )
+    from aiogram.exceptions import TelegramBadRequest
+    try:
+        await callback.message.edit_text(
+            get_text('admin_stock_select_prod_prompt', lang),
+            reply_markup=kb,
+            parse_mode="Markdown"
+        )
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
     await callback.answer()
 
 @router.callback_query(F.data.startswith("admin_stk_"))
@@ -3124,6 +3134,27 @@ async def process_custom_price_user_id(message: Message, state: FSMContext, lang
         reply_markup=keyboards.get_admin_select_product_for_custom_price_keyboard(products, user_id, lang),
         parse_mode="Markdown"
     )
+
+@router.callback_query(F.data.startswith("admin_cp_prodpg_"))
+async def cb_admin_cp_product_page(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    parts = callback.data.split("_")
+    try:
+        target_uid = int(parts[3])
+        page = max(0, int(parts[4]))
+    except (IndexError, ValueError):
+        await callback.answer()
+        return
+    products = await get_products()
+    kb = keyboards.get_admin_select_product_for_custom_price_keyboard(products, target_uid, lang, page=page)
+    from aiogram.exceptions import TelegramBadRequest
+    try:
+        await callback.message.edit_reply_markup(reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
+    await callback.answer()
 
 @router.callback_query(F.data.startswith("admin_cp_set_"))
 async def cb_admin_cp_select_product(callback: CallbackQuery, state: FSMContext, lang='en'):

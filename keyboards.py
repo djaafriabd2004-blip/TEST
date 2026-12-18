@@ -199,6 +199,10 @@ USER_UI_EMOJIS = {
     'refresh':               '5807492110059838726',  # 🔄 Refresh Arrows (SfSymbols)
     'channel':               '6021726637857446455',  # 📣 Megaphone (SfSymbols)
     'verify_sub':            '6019175208240289774',  # ✅ Verified Checkmark Badge (SfSymbols)
+    'prev_page':             '5805509901048356965',  # ⬅️ Left Arrow (SfSymbols)
+    'next_page':             '5805274936272494654',  # ➡️ Right Arrow (SfSymbols)
+    'share':                 '6021773809483258483',  # 📤 Share / Outbox (SfSymbols)
+    'gift':                  '6023826881160157558',  # 🎁 Gift Box (SfSymbols)
 }
 
 
@@ -326,7 +330,46 @@ def get_language_keyboard(lang_emojis=None) -> InlineKeyboardMarkup:
     builder.adjust(2, 2, 2, 2)
     return builder.as_markup()
 
-def get_products_keyboard(products, stock_counts=None, lang='en', category_id=None) -> InlineKeyboardMarkup:
+def _append_shop_nav_row(builder: InlineKeyboardBuilder, page: int, total_pages: int, cb_prefix: str, lang: str = 'en') -> int:
+    """Appends sleek Prev / Page / Next buttons when total_pages > 1 and returns button count added."""
+    if total_pages <= 1:
+        return 0
+    prev_lbl = "السابق" if lang == 'ar' else ("Назад" if lang == 'ru' else "Prev")
+    next_lbl = "التالي" if lang == 'ar' else ("Далее" if lang == 'ru' else "Next")
+    nav_count = 0
+    if page > 0:
+        add_ui_button(builder, f"⬅️ {prev_lbl}", 'prev_page', callback_data=f"{cb_prefix}{page - 1}", style="primary")
+        nav_count += 1
+    builder.button(text=f"📄 {page + 1}/{total_pages}", callback_data="shop_noop", style="primary")
+    nav_count += 1
+    if page < total_pages - 1:
+        add_ui_button(builder, f"➡️ {next_lbl}", 'next_page', callback_data=f"{cb_prefix}{page + 1}", style="primary")
+        nav_count += 1
+    return nav_count
+
+
+def _append_admin_nav_row(builder: InlineKeyboardBuilder, page: int, total_pages: int, cb_prefix: str) -> int:
+    """Appends admin Prev / Page / Next buttons when total_pages > 1 and returns button count added."""
+    if total_pages <= 1:
+        return 0
+    nav_count = 0
+    if page > 0:
+        builder.button(text="⬅️ Prev", callback_data=f"{cb_prefix}{page - 1}")
+        nav_count += 1
+    builder.button(text=f"📄 {page + 1}/{total_pages}", callback_data="ignore")
+    nav_count += 1
+    if page < total_pages - 1:
+        builder.button(text="Next ➡️", callback_data=f"{cb_prefix}{page + 1}")
+        nav_count += 1
+    return nav_count
+
+
+def _clip_admin_label(text: str, max_len: int = 44) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= max_len else (clean[:max_len - 1].rstrip() + "…")
+
+
+def get_products_keyboard(products, stock_counts=None, lang='en', category_id=None, page: int = 0, per_page: int = 25) -> InlineKeyboardMarkup:
     if not lang or lang not in SUPPORTED_LANGUAGES:
         lang = 'en'
     builder = InlineKeyboardBuilder()
@@ -340,7 +383,13 @@ def get_products_keyboard(products, stock_counts=None, lang='en', category_id=No
             _product_alpha_key(p, lang),
         ),
     )
-    for product in ordered_products:
+    total = len(ordered_products)
+    per_page = max(1, int(per_page or 25))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    page_products = ordered_products[page * per_page : (page + 1) * per_page]
+
+    for product in page_products:
         # Show product name + price (smartly truncated if long so the price is never clipped)
         keys = product.keys() if hasattr(product, 'keys') else []
         name_key = f'name_{lang}'
@@ -361,31 +410,32 @@ def get_products_keyboard(products, stock_counts=None, lang='en', category_id=No
             kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
         
         builder.button(**kwargs)
-        
+
+    adjust_pattern = [1] * len(page_products)
+    if total_pages > 1:
+        cat_token = str(category_id) if category_id is not None else "all"
+        nav_cnt = _append_shop_nav_row(builder, page, total_pages, f"shop_pg_{cat_token}_", lang=lang)
+        if nav_cnt:
+            adjust_pattern.append(nav_cnt)
+
     if category_id is not None:
         add_ui_button(builder, get_text('btn_back_to_categories', lang), 'back_to_categories', callback_data="shop_categories", style="danger")
-    builder.adjust(1)
+        adjust_pattern.append(1)
+
+    if adjust_pattern:
+        builder.adjust(*adjust_pattern)
+    else:
+        builder.adjust(1)
     return builder.as_markup()
 
-def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, lang='en') -> InlineKeyboardMarkup:
+def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, lang='en', page: int = 0, per_page: int = 25) -> InlineKeyboardMarkup:
     if not lang or lang not in SUPPORTED_LANGUAGES:
         lang = 'en'
     builder = InlineKeyboardBuilder()
     if stock_counts is None:
         stock_counts = {}
-        
-    # 1. Categories first
-    for cat in categories:
-        cat_dict = dict(cat)
-        c_name = cat_dict.get(f'name_{lang}') or cat_dict.get('name_en')
-        c_emoji = cat_dict.get('icon_emoji') or '📁'
-        c_custom_eid = cat_dict.get('custom_emoji_id')
-        if is_valid_custom_emoji_id(c_custom_eid):
-            builder.button(text=f"{c_name}", callback_data=f"cat_view_{cat_dict['id']}", icon_custom_emoji_id=str(c_custom_eid).strip(), style="primary")
-        else:
-            builder.button(text=f"{c_emoji} {c_name}", callback_data=f"cat_view_{cat_dict['id']}", style="primary")
-        
-    # 2. Standalone / Uncategorized products (in-stock first A-Z, out-of-stock always at the bottom A-Z)
+
+    # 1. Categories first, 2. Standalone products (in-stock A-Z, then out-of-stock A-Z)
     ordered_standalone = sorted(
         standalone_products,
         key=lambda p: (
@@ -393,28 +443,54 @@ def get_shop_home_keyboard(categories, standalone_products, stock_counts=None, l
             _product_alpha_key(p, lang),
         ),
     )
-    for product in ordered_standalone:
-        keys = product.keys() if hasattr(product, 'keys') else []
-        name_key = f'name_{lang}'
-        name = (product[name_key] if name_key in keys and product[name_key] else product['name_en']) or ''
-        price = product['price']
-        emoji_id = product['custom_emoji_id'] if 'custom_emoji_id' in product.keys() else None
-        has_icon = is_valid_custom_emoji_id(emoji_id)
-        
-        stock = stock_counts.get(product['id'], 0)
-        style = "success" if stock > 0 else "danger"
-        
-        kwargs = {
-            "text": format_product_button_text(name, price, has_icon=has_icon),
-            "callback_data": f"prod_view_{product['id']}",
-            "style": style
-        }
-        if has_icon:
-            kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
+    combined = [("cat", cat) for cat in (categories or [])] + [("prod", prod) for prod in ordered_standalone]
+    total = len(combined)
+    per_page = max(1, int(per_page or 25))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    page_items = combined[page * per_page : (page + 1) * per_page]
+
+    for kind, item in page_items:
+        if kind == "cat":
+            cat_dict = dict(item)
+            c_name = cat_dict.get(f'name_{lang}') or cat_dict.get('name_en')
+            c_emoji = cat_dict.get('icon_emoji') or '📁'
+            c_custom_eid = cat_dict.get('custom_emoji_id')
+            if is_valid_custom_emoji_id(c_custom_eid):
+                builder.button(text=f"{c_name}", callback_data=f"cat_view_{cat_dict['id']}", icon_custom_emoji_id=str(c_custom_eid).strip(), style="primary")
+            else:
+                builder.button(text=f"{c_emoji} {c_name}", callback_data=f"cat_view_{cat_dict['id']}", style="primary")
+        else:
+            product = item
+            keys = product.keys() if hasattr(product, 'keys') else []
+            name_key = f'name_{lang}'
+            name = (product[name_key] if name_key in keys and product[name_key] else product['name_en']) or ''
+            price = product['price']
+            emoji_id = product['custom_emoji_id'] if 'custom_emoji_id' in product.keys() else None
+            has_icon = is_valid_custom_emoji_id(emoji_id)
             
-        builder.button(**kwargs)
-        
-    builder.adjust(1)
+            stock = stock_counts.get(product['id'], 0)
+            style = "success" if stock > 0 else "danger"
+            
+            kwargs = {
+                "text": format_product_button_text(name, price, has_icon=has_icon),
+                "callback_data": f"prod_view_{product['id']}",
+                "style": style
+            }
+            if has_icon:
+                kwargs["icon_custom_emoji_id"] = str(emoji_id).strip()
+                
+            builder.button(**kwargs)
+
+    adjust_pattern = [1] * len(page_items)
+    if total_pages > 1:
+        nav_cnt = _append_shop_nav_row(builder, page, total_pages, "shop_home_pg_", lang=lang)
+        if nav_cnt:
+            adjust_pattern.append(nav_cnt)
+    if adjust_pattern:
+        builder.adjust(*adjust_pattern)
+    else:
+        builder.adjust(1)
     return builder.as_markup()
 
 def get_product_view_keyboard(product_id, has_stock, lang='en', is_subscribed=False, category_id=None) -> InlineKeyboardMarkup:
@@ -572,16 +648,28 @@ def get_admin_custom_prices_keyboard(custom_prices, lang='en') -> InlineKeyboard
     builder.adjust(*adjust_pattern)
     return builder.as_markup()
 
-def get_admin_select_product_for_custom_price_keyboard(products, user_id, lang='en') -> InlineKeyboardMarkup:
+def get_admin_select_product_for_custom_price_keyboard(products, user_id, lang='en', page: int = 0, per_page: int = 20) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    for prod in products:
-        prod_dict = dict(prod)
+    total = len(products)
+    per_page = max(1, int(per_page or 20))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    page_prods = products[page * per_page : (page + 1) * per_page]
+
+    for prod in page_prods:
+        prod_dict = dict(prod) if hasattr(prod, 'keys') else prod
         name_k = f'name_{lang}'
-        prod_name = prod_dict.get(name_k) or prod_dict.get('name_en') or f"Product #{prod_dict['id']}"
+        prod_name = _clip_admin_label(prod_dict.get(name_k) or prod_dict.get('name_en') or f"Product #{prod_dict['id']}", 40)
         price = float(prod_dict.get('price', 0.0))
         builder.button(text=f"🛍️ {prod_name} (${price:.2f})", callback_data=f"admin_cp_set_{user_id}_{prod_dict['id']}")
+
+    adjust_pattern = [1] * len(page_prods)
+    nav_cnt = _append_admin_nav_row(builder, page, total_pages, f"admin_cp_prodpg_{user_id}_")
+    if nav_cnt:
+        adjust_pattern.append(nav_cnt)
     builder.button(text=get_text('btn_admin_back', lang), callback_data="admin_custom_prices_menu")
-    builder.adjust(1)
+    adjust_pattern.append(1)
+    builder.adjust(*adjust_pattern)
     return builder.as_markup()
 
 def get_admin_ban_menu_keyboard(lang='en') -> InlineKeyboardMarkup:
@@ -625,17 +713,85 @@ def get_admin_menu_keyboard(lang='en') -> InlineKeyboardMarkup:
     builder.adjust(2)
     return builder.as_markup()
 
-def get_admin_products_keyboard(products, lang='en') -> InlineKeyboardMarkup:
+def get_admin_manage_products_keyboard(products, hide_oos: str = "0", lang: str = 'en', page: int = 0, per_page: int = 20) -> InlineKeyboardMarkup:
+    """Paginated Admin Manage Products keyboard — prevents Telegram 'reply markup is too long' on large catalogs."""
     builder = InlineKeyboardBuilder()
-    for product in products:
+    oos_status_text = get_text('status_hide_oos_on', lang) if hide_oos == "1" else get_text('status_hide_oos_off', lang)
+    builder.button(text=get_text('btn_admin_add_product', lang), callback_data="admin_prod_add")
+    builder.button(text=get_text('btn_admin_reorder_products', lang), callback_data="admin_reorder_prods")
+    builder.button(text=get_text('btn_admin_manage_categories', lang), callback_data="admin_manage_categories")
+    builder.button(text=get_text('btn_admin_toggle_hide_oos', lang, status=oos_status_text), callback_data="admin_toggle_hide_oos")
+
+    total = len(products)
+    per_page = max(1, int(per_page or 20))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    page_prods = products[page * per_page : (page + 1) * per_page]
+
+    for prod in page_prods:
+        prod_dict = dict(prod) if hasattr(prod, 'keys') else prod
+        name_k = f'name_{lang}'
+        raw_name = prod_dict.get(name_k) or prod_dict.get('name_en') or prod_dict.get('name_ar') or f"Product #{prod_dict.get('id')}"
+        name = _clip_admin_label(raw_name, 42)
+        price = float(prod_dict.get('price', 0.0) or 0.0)
+        builder.button(text=f"✏️ {name} (${price:.2f})", callback_data=f"admin_prod_view_{prod_dict['id']}")
+
+    adjust_pattern = [1, 2, 1] + ([1] * len(page_prods))
+    nav_cnt = _append_admin_nav_row(builder, page, total_pages, "admin_mp_pg_")
+    if nav_cnt:
+        adjust_pattern.append(nav_cnt)
+    builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
+    adjust_pattern.append(1)
+    builder.adjust(*adjust_pattern)
+    return builder.as_markup()
+
+
+def get_admin_stock_select_product_keyboard(products, action_type: str = 'add', lang: str = 'en', page: int = 0, per_page: int = 20) -> InlineKeyboardMarkup:
+    """Paginated product picker for Add Stock / Bulk Add Stock."""
+    builder = InlineKeyboardBuilder()
+    total = len(products)
+    per_page = max(1, int(per_page or 20))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    page_prods = products[page * per_page : (page + 1) * per_page]
+
+    for prod in page_prods:
+        prod_dict = dict(prod) if hasattr(prod, 'keys') else prod
+        name_k = f'name_{lang}'
+        raw_name = prod_dict.get(name_k) or prod_dict.get('name_en') or prod_dict.get('name_ar') or f"Product #{prod_dict.get('id')}"
+        builder.button(text=_clip_admin_label(raw_name, 48), callback_data=f"admin_stk_{action_type}_{prod_dict['id']}")
+
+    adjust_pattern = [1] * len(page_prods)
+    nav_cnt = _append_admin_nav_row(builder, page, total_pages, f"admin_stkpg_{action_type}_")
+    if nav_cnt:
+        adjust_pattern.append(nav_cnt)
+    builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
+    adjust_pattern.append(1)
+    builder.adjust(*adjust_pattern)
+    return builder.as_markup()
+
+
+def get_admin_products_keyboard(products, lang='en', page: int = 0, per_page: int = 20) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    total = len(products)
+    per_page = max(1, int(per_page or 20))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    page_prods = products[page * per_page : (page + 1) * per_page]
+    for product in page_prods:
         prod_dict = dict(product) if hasattr(product, 'keys') else product
         name_k = f'name_{lang}'
-        prod_name = prod_dict.get(name_k) or prod_dict.get('name_en') or f"Product #{prod_dict.get('id')}"
+        prod_name = _clip_admin_label(prod_dict.get(name_k) or prod_dict.get('name_en') or f"Product #{prod_dict.get('id')}", 42)
         price = float(prod_dict.get('price', 0.0))
         builder.button(text=f"✏️ {prod_name} (${price:.2f})", callback_data=f"admin_prod_edit_{prod_dict['id']}")
+    adjust_pattern = [1] * len(page_prods)
+    nav_cnt = _append_admin_nav_row(builder, page, total_pages, "admin_mp_pg_")
+    if nav_cnt:
+        adjust_pattern.append(nav_cnt)
     builder.button(text=get_text('btn_admin_add_product', lang), callback_data="admin_prod_add")
     builder.button(text=get_text('btn_admin_back_to_panel', lang), callback_data="admin_menu")
-    builder.adjust(1)
+    adjust_pattern.extend([1, 1])
+    builder.adjust(*adjust_pattern)
     return builder.as_markup()
 
 def get_admin_product_edit_keyboard(product_id, lang='en', cat_name=None, requires_email=0) -> InlineKeyboardMarkup:
@@ -987,15 +1143,28 @@ def get_admin_product_categories_picker(product_id, categories, current_cat_id=N
     builder.adjust(1)
     return builder.as_markup()
 
-def get_admin_reorder_keyboard(products, lang='en') -> InlineKeyboardMarkup:
+def get_admin_reorder_keyboard(products, lang='en', page: int = 0, per_page: int = 20) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    for idx, p in enumerate(products, 1):
+    total = len(products)
+    per_page = max(1, int(per_page or 20))
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    start_idx = page * per_page
+    page_prods = products[start_idx : start_idx + per_page]
+
+    for idx, p in enumerate(page_prods, start_idx + 1):
         p_dict = dict(p) if hasattr(p, 'keys') else p
-        name = p_dict.get(f'name_{lang}') or p_dict.get('name_en')
-        price = p_dict.get('price', 0.0)
+        name = _clip_admin_label(p_dict.get(f'name_{lang}') or p_dict.get('name_en'), 38)
+        price = float(p_dict.get('price', 0.0) or 0.0)
         builder.button(text=f"#{idx} 📦 {name} (${price:.2f})", callback_data=f"admin_reord_sel_{p_dict['id']}")
+
+    adjust_pattern = [1] * len(page_prods)
+    nav_cnt = _append_admin_nav_row(builder, page, total_pages, "admin_reord_pg_")
+    if nav_cnt:
+        adjust_pattern.append(nav_cnt)
     builder.button(text=get_text('btn_admin_back', lang), callback_data="admin_manage_products")
-    builder.adjust(1)
+    adjust_pattern.append(1)
+    builder.adjust(*adjust_pattern)
     return builder.as_markup()
 
 def get_admin_reorder_item_keyboard(product_id, current_pos, total_count, lang='en') -> InlineKeyboardMarkup:
