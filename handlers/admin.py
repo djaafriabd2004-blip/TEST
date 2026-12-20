@@ -4844,36 +4844,74 @@ async def cb_admin_prov_sync(callback: CallbackQuery, state: FSMContext, lang='e
         return
 
     await callback.answer("⏳ Syncing...")
-    await callback.message.edit_text("⏳ *Syncing live prices and stock from provider...*\n_(جاري تحديث الأسعار والمخزون مباشرة من المزود)_", parse_mode="Markdown")
+    await callback.message.edit_text(
+        "⏳ <b>Syncing live prices, stock, names &amp; descriptions from provider...</b>\n"
+        "<i>(جاري تحديث الأسعار والمخزون والأسماء والأوصاف مباشرة من المزود)</i>",
+        parse_mode="HTML",
+    )
 
-    res = await sync_provider_catalog_now(provider_id=provider_id, force_refresh=True, bot=callback.bot)
+    res = await sync_provider_catalog_now(
+        provider_id=provider_id,
+        force_refresh=True,
+        bot=callback.bot,
+        sync_metadata=True,
+    )
     checked = res.get("checked", 0)
     changes = res.get("changes") or []
+    meta_changes = res.get("meta_changes") or []
 
+    import html as _html
     prov_dict = dict(prov)
-    display_name = prov_dict.get('store_name') or prov_dict.get('base_url')
-    if changes:
+    display_name = _html.escape(str(prov_dict.get('store_name') or prov_dict.get('base_url') or f"#{provider_id}"))
+
+    if changes or meta_changes:
         lines = [
-            f"✅ *تم تحديث أسعار ومخزون المزود ({display_name})!*\n"
-            f"📦 تم فحص: `{checked}` منتج | 🔄 تغيرت أسعار: `{len(changes)}` منتج\n"
+            f"✅ <b>تمت مزامنة المزود ({display_name}) بنجاح!</b>\n"
+            f"📦 تم فحص: <code>{checked}</code> منتج | "
+            f"💵 تغيّرت أسعار: <code>{len(changes)}</code> | "
+            f"📝 حُدّثت معلومات: <code>{len(meta_changes)}</code>"
         ]
-        for ch in changes[:15]:
-            pname = (ch.get('name_ar') or ch.get('name_en') or f"#{ch['id']}").replace("`", "'")
-            lines.append(
-                f"• `{pname}`\n"
-                f"  💵 التكلفة: `${ch['old_cost']:.2f}` ➡️ `${ch['new_cost']:.2f}` | البيع: `${ch['old_price']:.2f}` ➡️ `${ch['new_price']:.2f}`"
-            )
-        if len(changes) > 15:
-            lines.append(f"\n_... +{len(changes) - 15} more items_")
+        if changes:
+            lines.append("\n<b>💵 تحديثات الأسعار والتكلفة:</b>")
+            for ch in changes[:10]:
+                pname = _html.escape(str(ch.get('name_en') or ch.get('name_ar') or f"#{ch['id']}"))
+                lines.append(
+                    f"• <code>{pname}</code>\n"
+                    f"  التكلفة: <code>${ch['old_cost']:.2f}</code> ➡️ <code>${ch['new_cost']:.2f}</code> | "
+                    f"البيع: <code>${ch['old_price']:.2f}</code> ➡️ <code>${ch['new_price']:.2f}</code>"
+                )
+            if len(changes) > 10:
+                lines.append(f"<i>... +{len(changes) - 10} more price updates</i>")
+        if meta_changes:
+            lines.append("\n<b>📝 تحديثات الأسماء والأوصاف:</b>")
+            for mc in meta_changes[:12]:
+                tags = []
+                if mc.get("name_changed"):
+                    tags.append("🏷️ الاسم")
+                if mc.get("desc_changed"):
+                    tags.append("📝 الوصف")
+                tag_str = " + ".join(tags)
+                new_nm = _html.escape(str(mc.get("new_name") or f"#{mc['id']}"))
+                if mc.get("name_changed"):
+                    old_nm = _html.escape(str(mc.get("old_name") or ""))
+                    lines.append(f"• <code>{old_nm}</code> ➡️ <code>{new_nm}</code> <i>({tag_str})</i>")
+                else:
+                    lines.append(f"• <code>{new_nm}</code> <i>({tag_str})</i>")
+            if len(meta_changes) > 12:
+                lines.append(f"<i>... +{len(meta_changes) - 12} more info updates</i>")
         report = "\n".join(lines)
     else:
         report = (
-            f"✅ *المزود ({display_name}) محدث بالكامل!*\n\n"
-            f"📦 تم فحص `{checked}` منتج مرتبط بهذا المزود.\n"
-            f"💵 جميع الأسعار والمخزون مطابقة لآخر تحديثات المزود."
+            f"✅ <b>المزود ({display_name}) محدّث بالكامل!</b>\n\n"
+            f"📦 تم فحص <code>{checked}</code> منتج مرتبط بهذا المزود.\n"
+            f"💵 جميع الأسعار والمخزون والأسماء والأوصاف مطابقة لآخر تحديثات المزود."
         )
 
-    await callback.message.edit_text(report, reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang), parse_mode="Markdown")
+    await callback.message.edit_text(
+        report,
+        reply_markup=keyboards.get_provider_manage_keyboard(provider_id, lang),
+        parse_mode="HTML",
+    )
 
 @router.callback_query(F.data.startswith("admin_prov_pull_"))
 async def cb_admin_prov_pull(callback: CallbackQuery, state: FSMContext, lang='en'):

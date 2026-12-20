@@ -1805,10 +1805,12 @@ async def sync_single_provider_product(product_id: int, quantity: int = 1, force
     _PROVIDER_PRICE_SYNC_CACHE[product_id] = time.time()
     return product, local_count + int(prov_stock)
 
-async def get_all_stock_counts(products=None, use_cache=True, local_only=False, force_refresh=False, bot=None, provider_id=None, refresh_stale_sync=False):
+async def get_all_stock_counts(products=None, use_cache=True, local_only=False, force_refresh=False, bot=None, provider_id=None, refresh_stale_sync=False, sync_metadata=False):
     """
     Optimized batch function to get stock counts & sync prices for all provider products in 1 DB connection
     with intelligent in-memory TTL caching and single bulk requests per provider.
+    When sync_metadata=True (manual admin Sync button), also updates product names & descriptions from
+    the same bulk catalog payload with zero extra HTTP requests.
     """
     import time
     import inspect
@@ -1831,6 +1833,8 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
         query_prov = """
             SELECT p.id as product_id, p.provider_id, p.provider_product_id,
                    p.pricing_type, p.margin_value, p.min_price, p.price, p.last_provider_cost, p.requires_email,
+                   p.name_ar, p.name_en, p.name_ru,
+                   p.description_ar, p.description_en, p.description_ru,
                    pr.base_url, pr.api_key, pr.field_mapping
             FROM products p
             JOIN providers pr ON p.provider_id = pr.id
@@ -1882,6 +1886,7 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
             providers_group[pr_id]["items"].append(item)
 
         pending_db_updates = []
+        pending_meta_updates = []
         price_changed_pids = []
 
         async def process_provider_products(pr_id, pr_data):
@@ -1968,6 +1973,53 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
                                     pending_db_updates.append((None, None, new_req, it_pid))
                             except Exception as sync_p_err:
                                 logger.debug(f"Price/email sync prep error for {it_pid}: {sync_p_err}")
+
+                            # Opt-in manual Sync: also refresh name & description from the same bulk catalog item
+                            if sync_metadata:
+                                try:
+                                    raw_name = str(p.get('name') or p.get('name_en') or p.get('name_ar') or '').strip()
+                                    prov_name_en = str(p.get('name_en') or raw_name).strip()
+                                    prov_name_ar = str(p.get('name_ar') or raw_name).strip()
+                                    prov_name_ru = str(p.get('name_ru') or raw_name).strip()
+
+                                    raw_desc = str(p.get('description') or p.get('description_en') or p.get('description_ar') or '').strip()
+                                    prov_desc_en = str(p.get('description_en') or raw_desc).strip()
+                                    prov_desc_ar = str(p.get('description_ar') or raw_desc).strip()
+                                    prov_desc_ru = str(p.get('description_ru') or raw_desc).strip()
+
+                                    cur_name_ar = str(it['name_ar'] or '').strip()
+                                    cur_name_en = str(it['name_en'] or '').strip()
+                                    cur_name_ru = str(it['name_ru'] or '').strip()
+                                    cur_desc_ar = str(it['description_ar'] or '').strip()
+                                    cur_desc_en = str(it['description_en'] or '').strip()
+                                    cur_desc_ru = str(it['description_ru'] or '').strip()
+
+                                    upd_name_ar = prov_name_ar if prov_name_ar else cur_name_ar
+                                    upd_name_en = prov_name_en if prov_name_en else cur_name_en
+                                    upd_name_ru = prov_name_ru if prov_name_ru else cur_name_ru
+
+                                    upd_desc_ar = prov_desc_ar if prov_desc_ar else cur_desc_ar
+                                    upd_desc_en = prov_desc_en if prov_desc_en else cur_desc_en
+                                    upd_desc_ru = prov_desc_ru if prov_desc_ru else cur_desc_ru
+
+                                    name_changed = (
+                                        (upd_name_ar != cur_name_ar)
+                                        or (upd_name_en != cur_name_en)
+                                        or (upd_name_ru != cur_name_ru)
+                                    )
+                                    desc_changed = (
+                                        (upd_desc_ar != cur_desc_ar)
+                                        or (upd_desc_en != cur_desc_en)
+                                        or (upd_desc_ru != cur_desc_ru)
+                                    )
+                                    if name_changed or desc_changed:
+                                        pending_meta_updates.append((
+                                            upd_name_ar, upd_name_en, upd_name_ru,
+                                            upd_desc_ar, upd_desc_en, upd_desc_ru,
+                                            desc_changed, it_pid
+                                        ))
+                                except Exception as meta_err:
+                                    logger.debug(f"Metadata sync prep error for {it_pid}: {meta_err}")
                             break
 
                 if not matched:
@@ -2031,8 +2083,8 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
         # Process all providers concurrently
         await asyncio.gather(*(process_provider_products(pr_id, pr_data) for pr_id, pr_data in providers_group.items()), return_exceptions=True)
 
-        # Apply all collected price/cost/email updates in a single DB connection
-        if pending_db_updates:
+        # Apply all collected price/cost/email & optional metadata updates in a single DB connection
+        if pending_db_updates or pending_meta_updates:
             try:
                 async with aiosqlite.connect(DB_NAME, timeout=15.0) as update_db:
                     await update_db.execute("PRAGMA busy_timeout = 15000;")
@@ -2046,6 +2098,25 @@ async def get_all_stock_counts(products=None, use_cache=True, local_only=False, 
                             await update_db.execute(
                                 "UPDATE products SET requires_email = ? WHERE id = ?;",
                                 (new_req, it_pid)
+                            )
+                    for (
+                        upd_name_ar, upd_name_en, upd_name_ru,
+                        upd_desc_ar, upd_desc_en, upd_desc_ru,
+                        desc_changed, it_pid
+                    ) in pending_meta_updates:
+                        if desc_changed:
+                            await update_db.execute(
+                                """UPDATE products
+                                   SET name_ar = ?, name_en = ?, name_ru = ?,
+                                       description_ar = ?, description_en = ?, description_ru = ?,
+                                       description_entities_ar = NULL, description_entities_en = NULL, description_entities_ru = NULL
+                                   WHERE id = ?;""",
+                                (upd_name_ar, upd_name_en, upd_name_ru, upd_desc_ar, upd_desc_en, upd_desc_ru, it_pid)
+                            )
+                        else:
+                            await update_db.execute(
+                                "UPDATE products SET name_ar = ?, name_en = ?, name_ru = ? WHERE id = ?;",
+                                (upd_name_ar, upd_name_en, upd_name_ru, it_pid)
                             )
                     await update_db.commit()
             except Exception as batch_upd_err:
@@ -4173,16 +4244,17 @@ async def broadcast_new_product_to_users(bot, product_id):
     import asyncio
     asyncio.create_task(_run_broadcast())
 
-async def sync_provider_catalog_now(provider_id: Optional[int] = None, force_refresh: bool = True, bot=None) -> Dict[str, Any]:
+async def sync_provider_catalog_now(provider_id: Optional[int] = None, force_refresh: bool = True, bot=None, sync_metadata: bool = False) -> Dict[str, Any]:
     """
     Immediately synchronizes prices & stock for all products from one provider (or all providers).
-    Returns a summary dict with total checked count and detailed list of price changes.
+    When sync_metadata=True (manual admin Sync), also updates product names & descriptions from
+    the provider API and returns 'meta_changes' alongside 'changes'.
     """
     before_map = {}
     async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
         await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
-        q = "SELECT id, name_en, name_ar, price, last_provider_cost, provider_id FROM products WHERE provider_id IS NOT NULL"
+        q = "SELECT id, name_en, name_ar, name_ru, description_en, description_ar, price, last_provider_cost, provider_id FROM products WHERE provider_id IS NOT NULL"
         params = ()
         if provider_id is not None:
             q += " AND provider_id = ?;"
@@ -4197,20 +4269,22 @@ async def sync_provider_catalog_now(provider_id: Optional[int] = None, force_ref
                 # to concurrent API/bot requests while fresh data is fetched in-place.
 
     if not before_map:
-        return {"checked": 0, "changes": [], "stock_counts": {}}
+        return {"checked": 0, "changes": [], "meta_changes": [], "stock_counts": {}}
 
     stock_counts = await get_all_stock_counts(
         use_cache=False,
         force_refresh=force_refresh,
         bot=bot,
-        provider_id=provider_id
+        provider_id=provider_id,
+        sync_metadata=sync_metadata,
     )
 
     changes = []
+    meta_changes = []
     async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
         await db.execute("PRAGMA busy_timeout = 30000;")
         db.row_factory = aiosqlite.Row
-        q = "SELECT id, name_en, name_ar, price, last_provider_cost FROM products WHERE provider_id IS NOT NULL"
+        q = "SELECT id, name_en, name_ar, name_ru, description_en, description_ar, price, last_provider_cost FROM products WHERE provider_id IS NOT NULL"
         params = ()
         if provider_id is not None:
             q += " AND provider_id = ?;"
@@ -4239,10 +4313,28 @@ async def sync_provider_catalog_now(provider_id: Optional[int] = None, force_ref
                         "new_cost": new_c,
                         "stock": stock_counts.get(pid, 0)
                     })
+                if sync_metadata:
+                    n_changed = (
+                        str(prev.get('name_en') or '').strip() != str(r['name_en'] or '').strip()
+                        or str(prev.get('name_ar') or '').strip() != str(r['name_ar'] or '').strip()
+                    )
+                    d_changed = (
+                        str(prev.get('description_en') or '').strip() != str(r['description_en'] or '').strip()
+                        or str(prev.get('description_ar') or '').strip() != str(r['description_ar'] or '').strip()
+                    )
+                    if n_changed or d_changed:
+                        meta_changes.append({
+                            "id": pid,
+                            "old_name": prev.get('name_en') or prev.get('name_ar') or f"#{pid}",
+                            "new_name": r['name_en'] or r['name_ar'] or f"#{pid}",
+                            "name_changed": n_changed,
+                            "desc_changed": d_changed,
+                        })
 
     return {
         "checked": len(before_map),
         "changes": changes,
+        "meta_changes": meta_changes,
         "stock_counts": stock_counts
     }
 

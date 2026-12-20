@@ -944,7 +944,7 @@ def get_provider_manage_keyboard(provider_id, lang='en', error_count: int = 0) -
     builder = InlineKeyboardBuilder()
     builder.button(text="🔑 Update API Token / تعديل المفتاح", callback_data=f"admin_prov_editkey_{provider_id}")
     builder.button(text="⚙️ Custom Field Mapping / تخصيص الحقول", callback_data=f"admin_prov_map_{provider_id}")
-    builder.button(text="🔄 Sync Prices & Stock Now / تحديث الأسعار والمخزون", callback_data=f"admin_prov_sync_{provider_id}")
+    builder.button(text="🔄 Sync Prices, Stock & Info / تحديث الأسعار والوصف", callback_data=f"admin_prov_sync_{provider_id}")
     builder.button(text="📥 Pull/Import Products", callback_data=f"admin_prov_pull_{provider_id}")
     err_label = f"🚨 أخطاء هذا المزود ({error_count}) / Provider Errors" if error_count > 0 else "🚨 أخطاء هذا المزود / Provider Errors"
     builder.button(text=err_label, callback_data=f"admin_prov_errors_{provider_id}")
