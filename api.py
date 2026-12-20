@@ -9,10 +9,15 @@ logger = logging.getLogger(__name__)
 # Authentication Middleware
 @web.middleware
 async def api_key_auth_middleware(request, handler):
-    # Allow public endpoints and web portal (user checkout & admin portal)
+    # Allow public endpoints, legal pages, and web portal (user checkout & admin portal)
     clean_path = request.path.rstrip('/')
     if (
-        clean_path in ["", "/", "/api/health", "/health", "/v1/health", "/api/v1/health"]
+        clean_path in [
+            "", "/",
+            "/api/health", "/health", "/v1/health", "/api/v1/health",
+            "/privacy", "/privacy-policy",
+            "/terms", "/agreement", "/user-agreement",
+        ]
         or clean_path.startswith("/pay")
         or clean_path.startswith("/api/pay")
         or clean_path.startswith("/admin")
@@ -58,9 +63,13 @@ async def health_api(request):
     return web.json_response({"ok": True, "status": "healthy", "store_name": store_name})
 
 async def index_api(request):
-    from database import get_setting
-    store_name = await get_setting("store_name", "Digital Store")
-    return web.Response(text=f"Welcome to the {store_name} API server!")
+    accept = (request.headers.get("Accept") or "").lower()
+    if "application/json" in accept and "text/html" not in accept:
+        from database import get_setting
+        store_name = await get_setting("store_name", "Digital Store")
+        return web.json_response({"ok": True, "status": "online", "store_name": store_name})
+    from web_portal import get_landing_page
+    return await get_landing_page(request)
 
 async def get_me_api(request):
     user = request["user"]

@@ -439,6 +439,25 @@ def render_user_checkout_html(session: dict, settings: dict, store_name: str, bo
     default_amt = preset_amount if preset_amount > 0 else 10.0
     tg_return_url = f"https://t.me/{bot_username}" if bot_username else "tg://resolve"
 
+    from legal_docs import _clean_telegram_handle, _clean_email
+    _sup_user = _clean_telegram_handle(settings.get("support_username", ""))
+    _sup_email = _clean_email(settings.get("support_email", ""))
+    _support_links = []
+    if _sup_user:
+        _support_links.append(f'<a href="https://t.me/{html.escape(_sup_user)}" target="_blank" rel="noopener">Support (@{html.escape(_sup_user)})</a>')
+    if _sup_email:
+        _support_links.append(f'<a href="mailto:{html.escape(_sup_email)}">{html.escape(_sup_email)}</a>')
+    _support_footer_sep = (' &middot; ' + ' &middot; '.join(_support_links)) if _support_links else ''
+    legal_footer_html = (
+        '<footer style="margin-top:26px; padding-top:16px; border-top:1px solid var(--border); '
+        'text-align:center; font-size:0.78rem; color:var(--text-muted); line-height:1.8;">'
+        '<a href="/privacy" style="color:var(--text-muted); text-decoration:underline;">Политика конфиденциальности / Privacy Policy</a>'
+        ' &middot; '
+        '<a href="/terms" style="color:var(--text-muted); text-decoration:underline;">Пользовательское соглашение / User Agreement</a>'
+        f'{_support_footer_sep}'
+        '</footer>'
+    )
+
     i18n_json = json.dumps(I18N, ensure_ascii=False)
     enabled_json = json.dumps(methods_status)
 
@@ -1021,6 +1040,7 @@ def render_user_checkout_html(session: dict, settings: dict, store_name: str, bo
                 </a>
             </div>
         </div>
+        {legal_footer_html}
     </div>
 
     <!-- SUCCESS SCREEN -->
@@ -3447,16 +3467,12 @@ async def get_checkout_page(request: web.Request) -> web.Response:
         "cryptotransfer_enabled": await get_setting("cryptotransfer_enabled", "1"),
         "cryptobot_enabled": await get_setting("cryptobot_enabled", "1"),
         "xrocket_enabled": await get_setting("xrocket_enabled", "1"),
+        "support_username": await get_setting("support_username", ""),
+        "support_email": await get_setting("support_email", ""),
     }
 
-    bot_username = ""
-    bot = request.app.get("bot")
-    if bot:
-        try:
-            me = await bot.get_me()
-            bot_username = me.username
-        except Exception:
-            pass
+    from legal_docs import resolve_bot_username
+    bot_username = await resolve_bot_username(app=request.app)
 
     html_content = render_user_checkout_html(session, settings, store_name, bot_username)
     return web.Response(text=html_content, content_type="text/html")
@@ -4160,7 +4176,481 @@ async def api_admin_action_payment(request: web.Request) -> web.Response:
                 pass
 
 
+# ---------------------------------------------------------------------------
+# 4. PUBLIC LANDING & LEGAL COMPLIANCE PAGES (/, /privacy, /terms)
+#    Strictly NO product listings on the web — products & tariffs live in the
+#    Telegram bot only, with permanent buttons for Privacy Policy, User Agreement,
+#    and direct Support contacts.
+# ---------------------------------------------------------------------------
+
+_LEGAL_SHARED_CSS = """
+    <style>
+        .site-shell {
+            max-width: 860px;
+            width: 100%;
+            margin: 0 auto;
+            padding: 24px 18px 56px;
+        }
+        .site-nav {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding-bottom: 18px;
+            margin-bottom: 28px;
+            border-bottom: 1px solid var(--border);
+        }
+        .site-brand {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            color: #fff;
+            text-decoration: none;
+            font-weight: 900;
+            font-size: 1.1rem;
+        }
+        .site-brand-dot {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            background: rgba(0, 192, 135, 0.14);
+            border: 1px solid rgba(0, 192, 135, 0.35);
+            color: var(--accent);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .nav-links {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .nav-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 8px 13px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--bg-card);
+            color: var(--text-main);
+            text-decoration: none;
+            font-size: 0.84rem;
+            font-weight: 700;
+            transition: border-color 0.18s, background 0.18s, color 0.18s;
+        }
+        .nav-pill:hover {
+            border-color: #2E3D59;
+            background: var(--bg-card-hover);
+        }
+        .nav-pill.active {
+            border-color: var(--accent);
+            background: rgba(0, 192, 135, 0.12);
+            color: var(--accent);
+        }
+        .hero-card {
+            background: linear-gradient(155deg, #131B2A 0%, #0E1420 100%);
+            border: 1px solid var(--border);
+            border-radius: 22px;
+            padding: 36px 28px;
+            text-align: center;
+            margin-bottom: 22px;
+        }
+        .hero-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            padding: 6px 13px;
+            border-radius: 999px;
+            background: rgba(0, 192, 135, 0.12);
+            border: 1px solid rgba(0, 192, 135, 0.3);
+            color: var(--accent);
+            font-size: 0.8rem;
+            font-weight: 700;
+            margin-bottom: 16px;
+        }
+        .hero-card h1 {
+            font-size: clamp(1.55rem, 3.6vw, 2.2rem);
+            font-weight: 900;
+            color: #fff;
+            margin-bottom: 12px;
+            letter-spacing: -0.02em;
+        }
+        .hero-sub {
+            color: var(--text-muted);
+            font-size: 0.96rem;
+            line-height: 1.7;
+            max-width: 620px;
+            margin: 0 auto 24px;
+        }
+        .hero-cta-row {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 12px;
+        }
+        .btn-tg {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 9px;
+            padding: 13px 24px;
+            border-radius: 13px;
+            background: #2AABEE;
+            color: #fff;
+            font-weight: 800;
+            font-size: 0.96rem;
+            text-decoration: none;
+            transition: transform 0.15s, background 0.18s;
+        }
+        .btn-tg:hover {
+            background: #229ED9;
+            transform: translateY(-1px);
+        }
+        .info-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+            gap: 14px;
+            margin-bottom: 22px;
+        }
+        .info-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 12px;
+        }
+        .info-card h2 {
+            font-size: 1rem;
+            font-weight: 800;
+            color: #fff;
+            margin-bottom: 6px;
+        }
+        .info-card p {
+            color: var(--text-muted);
+            font-size: 0.86rem;
+            line-height: 1.6;
+        }
+        .card-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 10px 14px;
+            border-radius: 10px;
+            border: 1px solid #26334C;
+            background: rgba(255, 255, 255, 0.03);
+            color: #fff;
+            text-decoration: none;
+            font-size: 0.85rem;
+            font-weight: 700;
+            transition: border-color 0.18s, background 0.18s;
+        }
+        .card-btn:hover {
+            border-color: var(--accent);
+            background: rgba(0, 192, 135, 0.1);
+            color: var(--accent);
+        }
+        .legal-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 20px;
+            padding: clamp(20px, 4vw, 38px);
+        }
+        .legal-header {
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 18px;
+            margin-bottom: 24px;
+        }
+        .legal-header h1 {
+            font-size: clamp(1.35rem, 3vw, 1.85rem);
+            font-weight: 900;
+            color: #fff;
+            margin-bottom: 8px;
+        }
+        .legal-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px 18px;
+            color: var(--text-muted);
+            font-size: 0.85rem;
+        }
+        .legal-lead {
+            background: rgba(255, 255, 255, 0.03);
+            border-left: 3px solid var(--accent);
+            padding: 14px 16px;
+            border-radius: 0 12px 12px 0;
+            color: #D5DCE8;
+            font-size: 0.93rem;
+            line-height: 1.75;
+            margin-bottom: 24px;
+        }
+        .legal-section {
+            margin-bottom: 22px;
+        }
+        .legal-section h2 {
+            font-size: 1.06rem;
+            font-weight: 800;
+            color: #fff;
+            margin-bottom: 10px;
+        }
+        .legal-section p {
+            color: #CFD8E6;
+            font-size: 0.93rem;
+            line-height: 1.78;
+            margin-bottom: 10px;
+        }
+        .legal-section ul {
+            margin: 6px 0 12px 22px;
+            color: #CFD8E6;
+            font-size: 0.92rem;
+            line-height: 1.75;
+        }
+        .legal-section li {
+            margin-bottom: 5px;
+        }
+        .legal-section a, .legal-callout a, .site-footer a {
+            color: #60A5FA;
+            text-decoration: underline;
+            word-break: break-word;
+        }
+        .legal-callout {
+            margin-top: 26px;
+            padding: 16px 18px;
+            border-radius: 14px;
+            background: rgba(0, 192, 135, 0.09);
+            border: 1px solid rgba(0, 192, 135, 0.28);
+            color: #E6F9F2;
+            font-size: 0.92rem;
+            line-height: 1.7;
+        }
+        .site-footer {
+            margin-top: 26px;
+            padding-top: 18px;
+            border-top: 1px solid var(--border);
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            font-size: 0.82rem;
+            color: var(--text-muted);
+        }
+    </style>
+"""
+
+
+def _build_site_nav(ctx: dict, active: str) -> str:
+    store_name = html.escape(ctx.get("store_name") or "Digital Store")
+    bot_url = html.escape(ctx.get("bot_url") or "")
+    bot_username = html.escape(ctx.get("bot_username") or "")
+    bot_pill = (
+        f'<a class="nav-pill" href="{bot_url}" target="_blank" rel="noopener">Telegram @{bot_username}</a>'
+        if bot_url and bot_username else ""
+    )
+    return f"""
+        <header class="site-nav">
+            <a class="site-brand" href="/">
+                <span class="site-brand-dot">{SVG_SHIELD}</span>
+                <span>{store_name}</span>
+            </a>
+            <nav class="nav-links" aria-label="Primary navigation">
+                <a class="nav-pill {'active' if active == 'home' else ''}" href="/">Главная</a>
+                <a class="nav-pill {'active' if active == 'privacy' else ''}" href="/privacy">Политика конфиденциальности</a>
+                <a class="nav-pill {'active' if active == 'terms' else ''}" href="/terms">Пользовательское соглашение</a>
+                {bot_pill}
+            </nav>
+        </header>
+    """
+
+
+def _build_site_footer(ctx: dict) -> str:
+    store_name = html.escape(ctx.get("store_name") or "Digital Store")
+    from legal_docs import build_contacts_html
+    contacts = build_contacts_html(ctx)
+    contacts_part = f"<span>Поддержка: {contacts}</span>" if contacts else "<span>Поддержка: в Telegram-боте</span>"
+    return f"""
+        <footer class="site-footer">
+            <span>&copy; {store_name}</span>
+            <span>
+                <a href="/privacy">Политика конфиденциальности</a> &middot;
+                <a href="/terms">Пользовательское соглашение</a>
+            </span>
+            {contacts_part}
+        </footer>
+    """
+
+
+def render_landing_page_html(ctx: dict) -> str:
+    """Minimal official landing page: links to the Telegram bot, legal documents, and support. NO product listings."""
+    store_name = html.escape(ctx.get("store_name") or "Digital Store")
+    bot_username = html.escape(ctx.get("bot_username") or "")
+    bot_url = html.escape(ctx.get("bot_url") or "")
+    support_username = html.escape(ctx.get("support_username") or "")
+    support_tg_url = html.escape(ctx.get("support_tg_url") or "")
+    support_email = html.escape(ctx.get("support_email") or "")
+
+    bot_cta = (
+        f'<a class="btn-tg" href="{bot_url}" target="_blank" rel="noopener">{SVG_PLANE}<span>Открыть Telegram-бот (@{bot_username})</span></a>'
+        if bot_url else ""
+    )
+
+    support_actions = []
+    if support_username and support_tg_url:
+        support_actions.append(
+            f'<a class="card-btn" href="{support_tg_url}" target="_blank" rel="noopener">Telegram: @{support_username}</a>'
+        )
+    if support_email:
+        support_actions.append(
+            f'<a class="card-btn" href="mailto:{support_email}">Email: {support_email}</a>'
+        )
+    if not support_actions and bot_url:
+        support_actions.append(
+            f'<a class="card-btn" href="{bot_url}" target="_blank" rel="noopener">Раздел «Поддержка» в боте</a>'
+        )
+    support_actions_html = "".join(support_actions)
+
+    return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+    {COMMON_HEAD}
+    <title>{store_name} — Официальный сервис</title>
+    {_LEGAL_SHARED_CSS}
+</head>
+<body>
+    <div class="site-shell">
+        {_build_site_nav(ctx, 'home')}
+        <main>
+            <section class="hero-card">
+                <div class="hero-badge">{SVG_SHIELD}<span>Официальный Telegram-сервис</span></div>
+                <h1>{store_name}</h1>
+                <p class="hero-sub">
+                    Автоматизированный сервис цифровых товаров, подписок и лицензионных ключей в Telegram.<br>
+                    Актуальный каталог, описание товаров, действующие цены и тарифы доступны непосредственно в нашем Telegram-боте.
+                </p>
+                <div class="hero-cta-row">
+                    {bot_cta}
+                </div>
+            </section>
+
+            <section class="info-grid" aria-label="Документы и поддержка">
+                <div class="info-card">
+                    <div>
+                        <h2>Политика конфиденциальности</h2>
+                        <p>Порядок сбора, обработки, хранения и защиты данных пользователей сервиса.</p>
+                    </div>
+                    <a class="card-btn" href="/privacy">Открыть документ</a>
+                </div>
+
+                <div class="info-card">
+                    <div>
+                        <h2>Пользовательское соглашение</h2>
+                        <p>Условия предоставления цифровых товаров, порядок оплаты, доставки и возврата средств.</p>
+                    </div>
+                    <a class="card-btn" href="/terms">Открыть документ</a>
+                </div>
+
+                <div class="info-card">
+                    <div>
+                        <h2>Служба поддержки</h2>
+                        <p>Прямая связь с администратором по любым вопросам, заказам и платежам.</p>
+                    </div>
+                    <div style="display:flex; flex-direction:column; gap:8px;">
+                        {support_actions_html}
+                    </div>
+                </div>
+            </section>
+        </main>
+        {_build_site_footer(ctx)}
+    </div>
+</body>
+</html>
+"""
+
+
+def render_legal_page_html(ctx: dict, doc_type: str) -> str:
+    """Renders full verbatim Privacy Policy (/privacy) or User Agreement (/terms) page."""
+    from legal_docs import render_privacy_policy_web_article, render_user_agreement_web_article
+
+    store_name = html.escape(ctx.get("store_name") or "Digital Store")
+    eff_date = html.escape(ctx.get("effective_date") or "")
+
+    if doc_type == "privacy":
+        doc_title = "Политика конфиденциальности"
+        article_html = render_privacy_policy_web_article(ctx)
+        active_nav = "privacy"
+    else:
+        doc_title = "Пользовательское соглашение"
+        article_html = render_user_agreement_web_article(ctx)
+        active_nav = "terms"
+
+    return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+    {COMMON_HEAD}
+    <title>{doc_title} — {store_name}</title>
+    {_LEGAL_SHARED_CSS}
+</head>
+<body>
+    <div class="site-shell">
+        {_build_site_nav(ctx, active_nav)}
+        <main>
+            <article class="legal-card">
+                <div class="legal-header">
+                    <h1>{doc_title}</h1>
+                    <div class="legal-meta">
+                        <span><strong>Сервис:</strong> {store_name}</span>
+                        <span><strong>Дата актуализации:</strong> {eff_date}</span>
+                    </div>
+                </div>
+                {article_html}
+            </article>
+        </main>
+        {_build_site_footer(ctx)}
+    </div>
+</body>
+</html>
+"""
+
+
+def _request_origin(request: web.Request) -> str:
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip()
+    if host and not host.startswith(("127.0.0.1", "localhost", "0.0.0.0")):
+        return f"{proto}://{host}"
+    return ""
+
+
+async def get_landing_page(request: web.Request) -> web.Response:
+    from legal_docs import get_legal_context
+    ctx = await get_legal_context(app=request.app, request_base_url=_request_origin(request))
+    return web.Response(text=render_landing_page_html(ctx), content_type="text/html")
+
+
+async def get_privacy_page(request: web.Request) -> web.Response:
+    from legal_docs import get_legal_context
+    ctx = await get_legal_context(app=request.app, request_base_url=_request_origin(request))
+    return web.Response(text=render_legal_page_html(ctx, "privacy"), content_type="text/html")
+
+
+async def get_terms_page(request: web.Request) -> web.Response:
+    from legal_docs import get_legal_context
+    ctx = await get_legal_context(app=request.app, request_base_url=_request_origin(request))
+    return web.Response(text=render_legal_page_html(ctx, "terms"), content_type="text/html")
+
+
 def setup_web_portal_routes(app: web.Application):
+    app.router.add_get("/privacy", get_privacy_page)
+    app.router.add_get("/privacy-policy", get_privacy_page)
+    app.router.add_get("/terms", get_terms_page)
+    app.router.add_get("/agreement", get_terms_page)
+    app.router.add_get("/user-agreement", get_terms_page)
+
     app.router.add_get("/pay/{token}", get_checkout_page)
     app.router.add_get("/pay", get_checkout_page)
     app.router.add_post("/api/pay/verify-transaction", api_verify_payment)

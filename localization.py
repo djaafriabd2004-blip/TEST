@@ -173,6 +173,36 @@ LOCALIZATION = {
         'ko': "📜 이용 내역",
         'pt': "📜 Histórico"
     },
+    'btn_privacy_policy': {
+        'en': "🔒 Privacy Policy",
+        'ar': "🔒 سياسة الخصوصية",
+        'ru': "🔒 Политика конфиденциальности",
+        'fr': "🔒 Confidentialité",
+        'zh': "🔒 隐私政策",
+        'hi': "🔒 गोपनीयता नीति",
+        'ko': "🔒 개인정보 처리방침",
+        'pt': "🔒 Privacidade"
+    },
+    'btn_user_agreement': {
+        'en': "📄 User Agreement",
+        'ar': "📄 اتفاقية المستخدم",
+        'ru': "📄 Пользовательское соглашение",
+        'fr': "📄 Conditions d'utilisation",
+        'zh': "📄 用户协议",
+        'hi': "📄 उपयोगकर्ता समझौता",
+        'ko': "📄 이용약관",
+        'pt': "📄 Termos de Uso"
+    },
+    'btn_open_web_doc': {
+        'en': "🌐 Open Web Version",
+        'ar': "🌐 فتح النسخة على الموقع",
+        'ru': "🌐 Открыть веб-версию",
+        'fr': "🌐 Ouvrir la version web",
+        'zh': "🌐 打开网页版",
+        'hi': "🌐 वेब संस्करण खोलें",
+        'ko': "🌐 웹 버전 열기",
+        'pt': "🌐 Abrir Versão Web"
+    },
     'btn_web_checkout': {
         'en': "🌐 Web Checkout",
         'ar': "🌐 موقع الدفع والشحن",

@@ -375,6 +375,8 @@ async def db_init():
         # Seed settings if they don't exist
         default_settings = {
             'support_username': '',
+            'support_email': '',
+            'legal_effective_date': '',
             'referral_bonus_percent': '10',
             'force_join_channels': '',  # comma separated e.g. "@channel1,@channel2"
             'news_channel': '',

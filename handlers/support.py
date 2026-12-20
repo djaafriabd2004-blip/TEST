@@ -15,23 +15,49 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 @router.message(F.text.in_(get_button_variants('btn_support')))
-async def cmd_support(message: Message, lang='en'):
-    support_username = await get_setting("support_username", "None")
-    if not support_username or support_username == "None":
+async def cmd_support(message: Message, bot: Bot, lang='en'):
+    import html as _html
+    from legal_docs import get_legal_context
+
+    ctx = await get_legal_context(bot=bot)
+    username_clean = ctx.get("support_username", "")
+    support_email = ctx.get("support_email", "")
+    base_url = ctx.get("base_url", "")
+
+    if not username_clean and not support_email:
         await message.answer(get_text('support_no_handle', lang))
         return
-        
-    username_clean = support_username.strip()
-    if username_clean.startswith('@'):
-        username_clean = username_clean[1:]
-        
-    text = get_text('support_info', lang, username=username_clean)
-    
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [keyboards.make_ui_inline_button(get_text('btn_contact_support', lang), 'contact_support', url=f"https://t.me/{username_clean}", style="primary")]
-    ])
-    
-    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+    lines = []
+    if username_clean:
+        lines.append(get_text('support_info', lang, username=_html.escape(username_clean)))
+    if support_email:
+        email_label = {
+            'ar': "📧 البريد الإلكتروني للدعم:",
+            'ru': "📧 Электронная почта поддержки:",
+        }.get(lang, "📧 Support Email:")
+        lines.append(f"{email_label} <code>{_html.escape(support_email)}</code>")
+
+    text = "\n\n".join(lines)
+
+    rows = []
+    if username_clean:
+        rows.append([
+            keyboards.make_ui_inline_button(
+                get_text('btn_contact_support', lang),
+                'contact_support',
+                url=f"https://t.me/{username_clean}",
+                style="primary",
+            )
+        ])
+    if base_url:
+        rows.append([
+            InlineKeyboardButton(text=get_text('btn_privacy_policy', lang), url=f"{base_url}/privacy"),
+            InlineKeyboardButton(text=get_text('btn_user_agreement', lang), url=f"{base_url}/terms"),
+        ])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
 @router.message(SupportStates.waiting_for_message)
 async def process_support_message(message: Message, state: FSMContext, bot: Bot, lang='en'):

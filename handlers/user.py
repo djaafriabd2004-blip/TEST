@@ -307,6 +307,75 @@ async def cb_download_history_txt(callback: CallbackQuery, lang='en'):
     )
     await callback.message.answer_document(doc, caption=caption)
 
+
+def _build_legal_inline_kb(web_url: str, support_tg_url: str, lang: str):
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    builder = InlineKeyboardBuilder()
+    if web_url:
+        keyboards.add_ui_button(
+            builder,
+            get_text('btn_open_web_doc', lang),
+            'pay_web_link',
+            url=web_url,
+            style="primary",
+        )
+    if support_tg_url:
+        keyboards.add_ui_button(
+            builder,
+            get_text('btn_contact_support', lang),
+            'contact_support',
+            url=support_tg_url,
+        )
+    if not builder.buttons:
+        return None
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+@router.message(Command("privacy"))
+@router.message(F.text.in_(get_button_variants('btn_privacy_policy')))
+async def show_privacy_policy(message: Message, bot: Bot, lang='en'):
+    from legal_docs import get_legal_context, render_privacy_policy_telegram
+    from utils import send_message_with_retry
+
+    ctx = await get_legal_context(bot=bot)
+    chunks = render_privacy_policy_telegram(ctx)
+    web_url = f"{ctx['base_url']}/privacy" if ctx.get('base_url') else ""
+    kb = _build_legal_inline_kb(web_url, ctx.get('support_tg_url', ''), lang)
+
+    for idx, chunk in enumerate(chunks):
+        is_last = (idx == len(chunks) - 1)
+        await send_message_with_retry(
+            message.answer,
+            text=chunk,
+            reply_markup=(kb if is_last else None),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+@router.message(Command("terms", "agreement"))
+@router.message(F.text.in_(get_button_variants('btn_user_agreement')))
+async def show_user_agreement(message: Message, bot: Bot, lang='en'):
+    from legal_docs import get_legal_context, render_user_agreement_telegram
+    from utils import send_message_with_retry
+
+    ctx = await get_legal_context(bot=bot)
+    chunks = render_user_agreement_telegram(ctx)
+    web_url = f"{ctx['base_url']}/terms" if ctx.get('base_url') else ""
+    kb = _build_legal_inline_kb(web_url, ctx.get('support_tg_url', ''), lang)
+
+    for idx, chunk in enumerate(chunks):
+        is_last = (idx == len(chunks) - 1)
+        await send_message_with_retry(
+            message.answer,
+            text=chunk,
+            reply_markup=(kb if is_last else None),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
 @router.message(F.text.in_(get_button_variants('btn_my_preorders')))
 async def show_preorders_menu(message: Message, lang='en'):
     user_id = message.from_user.id

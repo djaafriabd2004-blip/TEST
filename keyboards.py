@@ -259,6 +259,8 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
             ('btn_support', 'support', 'primary'),
             ('btn_language', 'language', 'primary'),
             ('btn_reseller_api', 'reseller_api', 'primary'),
+            ('btn_privacy_policy', 'privacy_policy', None),
+            ('btn_user_agreement', 'user_agreement', None),
         ])
     else:
         buttons.extend([
@@ -270,6 +272,8 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
             ('btn_support', 'support', 'primary'),
             ('btn_language', 'language', 'primary'),
             ('btn_reseller_api', 'reseller_api', 'primary'),
+            ('btn_privacy_policy', 'privacy_policy', None),
+            ('btn_user_agreement', 'user_agreement', None),
         ])
     
     for text_key, emoji_key, style in buttons:
@@ -286,9 +290,9 @@ def get_main_menu(lang='en', is_admin=False, button_emojis=None, global_web_enab
         builder.button(**btn_kwargs)
     
     if global_web_enabled:
-        builder.adjust(1, 2, 2, 2, 3)
+        builder.adjust(1, 2, 2, 2, 3, 2)
     else:
-        builder.adjust(1, 2, 2, 2, 2)
+        builder.adjust(1, 2, 2, 2, 2, 2)
     
     if is_admin:
         # Add admin panel on its own line

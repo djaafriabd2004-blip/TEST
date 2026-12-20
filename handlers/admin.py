@@ -575,9 +575,38 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
         )
         
     elif menu == "admin_support_settings":
-        support = await get_setting("support_username", "None")
-        text = get_text('admin_settings_support_title', lang, support=support)
+        support = await get_setting("support_username", "") or "None"
+        support_email = await get_setting("support_email", "") or "Not set"
+        legal_date = await get_setting("legal_effective_date", "") or "Auto (Today)"
+        base_text = get_text('admin_settings_support_title', lang, support=support)
+        if lang == "ar":
+            extra = (
+                f"\n📧 *إيميل الدعم (اختياري):* `{support_email}`"
+                f"\n📅 *تاريخ المستندات القانونية:* `{legal_date}`"
+                f"\n\nℹ️ *ملاحظة:* يفضّل وضع يوزر حساب شخصي أو إيميل للدعم (وليس رابط مجموعة) لتوافق بوابات الدفع."
+            )
+            btn_email = "📧 تعيين إيميل الدعم"
+            btn_date = "📅 تعيين تاريخ المستندات القانونية"
+        elif lang == "ru":
+            extra = (
+                f"\n📧 *Email поддержки (опц.):* `{support_email}`"
+                f"\n📅 *Дата правовых документов:* `{legal_date}`"
+                f"\n\nℹ️ *Примечание:* Указывайте личный @username или email поддержки (не группу)."
+            )
+            btn_email = "📧 Указать Email поддержки"
+            btn_date = "📅 Дата правовых документов"
+        else:
+            extra = (
+                f"\n📧 *Support Email (optional):* `{support_email}`"
+                f"\n📅 *Legal Docs Date:* `{legal_date}`"
+                f"\n\nℹ️ *Note:* Use a direct personal Telegram @username or email (not a group) for payment gateway compliance."
+            )
+            btn_email = "📧 Set Support Email"
+            btn_date = "📅 Set Legal Docs Date"
+        text = base_text + extra
         builder.button(text=get_text('btn_admin_set_support', lang), callback_data="admin_set_support")
+        builder.button(text=btn_email, callback_data="admin_set_support_email")
+        builder.button(text=btn_date, callback_data="admin_set_legal_date")
         
     elif menu == "admin_charge_settings":
         stars = await get_setting("stars_enabled", "1")
@@ -2603,9 +2632,19 @@ async def cb_admin_set_setting(callback: CallbackQuery, state: FSMContext, lang=
             'ru': "📣 Введите юзернейм или ID новостного канала (напр. `@my_news_channel` или `-10012345678`):"
         },
         "support": {
-            'en': "🎧 Enter support handler username (e.g. `@support_username`):",
-            'ar': "🎧 أدخل يوزر حساب الدعم الفني (مثال: `@support_username`):",
-            'ru': "🎧 Введите юзернейм аккаунта поддержки (напр. `@support_username`):"
+            'en': "🎧 Enter direct support Telegram username (e.g. `@support_username`, NOT a group):",
+            'ar': "🎧 أدخل يوزر حساب الدعم الفني المباشر (مثال: `@support_username` — حساب شخصي وليس مجموعة):",
+            'ru': "🎧 Введите прямой юзернейм поддержки (напр. `@support_username`, не группу):"
+        },
+        "support_email": {
+            'en': "📧 Enter support email address (e.g. `support@example.com`, or send `-` to clear):",
+            'ar': "📧 أدخل البريد الإلكتروني للدعم الفني (مثال: `support@example.com` أو أرسل `-` لمسحه):",
+            'ru': "📧 Введите email службы поддержки (напр. `support@example.com` или `-` для очистки):"
+        },
+        "legal_date": {
+            'en': "📅 Enter effective date for Privacy Policy & User Agreement (e.g. `20.12.2026`, or send `-` for automatic current date):",
+            'ar': "📅 أدخل تاريخ سريان سياسة الخصوصية واتفاقية المستخدم (مثال: `20.12.2026` أو أرسل `-` لاستخدام تاريخ اليوم تلقائياً):",
+            'ru': "📅 Введите актуальную дату для документов (напр. `20.12.2026` или `-` для авто-даты):"
         },
         "stars_rate": {
             'en': "💱 Enter exchange rate (USD value per 1 Star, e.g. `0.02`):",
@@ -2749,6 +2788,8 @@ async def process_setting_value(message: Message, state: FSMContext, lang='en'):
         "force_join": "force_join_channels",
         "news_ch": "news_channel",
         "support": "support_username",
+        "support_email": "support_email",
+        "legal_date": "legal_effective_date",
         "stars_rate": "stars_rate",
         "ref_pct": "referral_bonus_percent",
         "crypto_addr_usdt": "crypto_addr_usdt",
@@ -2769,6 +2810,9 @@ async def process_setting_value(message: Message, state: FSMContext, lang='en'):
     if not db_key:
         await message.answer("❌ Invalid setting key.")
         return
+
+    if setting_key in ["support_email", "legal_date"] and val.lower() in ["-", "none", "clear", "auto", "off"]:
+        val = ""
         
     # Validate number keys
     if setting_key in ["stars_rate", "ref_pct"]:

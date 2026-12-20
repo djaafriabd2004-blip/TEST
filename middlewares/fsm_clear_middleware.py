@@ -31,18 +31,19 @@ def is_menu_button_text(text: str) -> bool:
         "📋 قائمة المنتجات المتوفرة", "📋 Available Products Post", "📋 Каталог в наличии",
         "🔙 Back to Main Menu", "🔙 العودة للقائمة الرئيسية", "🔙 Главное меню",
         "🔙 Back", "🔙 Back to Admin Panel", "🔙 Cancel", "🔙 رجوع", "🔙 إلغاء",
-        "/start", "/menu", "/admin"
+        "/start", "/menu", "/admin", "/privacy", "/terms", "/agreement", "/history"
     }
     
     if clean_text in static_menu_buttons:
         return True
         
     try:
-        from localization import LOCALIZATION
+        from localization import LOCALIZATION, strip_leading_emoji
         for key, translations in LOCALIZATION.items():
             if key.startswith('btn_') and isinstance(translations, dict):
                 for lang, val in translations.items():
-                    if clean_text == str(val).strip():
+                    val_str = str(val).strip()
+                    if clean_text == val_str or clean_text == strip_leading_emoji(val_str):
                         return True
     except Exception:
         pass
