@@ -2269,6 +2269,13 @@ async def _buy_product_internal(user_id, product_id, quantity=1, skip_balance_ch
                     customer_email=customer_email
                 )
                 if delivered_items:
+                    if len(delivered_items) > remaining_qty:
+                        logger.warning(
+                            f"Provider #{order_provider_id} returned {len(delivered_items)} item segments for requested "
+                            f"qty={remaining_qty} (product #{product_id}); consolidating into {remaining_qty} item(s)."
+                        )
+                        from providers_engine import normalize_delivered_items
+                        delivered_items = normalize_delivered_items(delivered_items, expected_quantity=remaining_qty)
                     provider_stock_data.extend(delivered_items)
             except Exception as pe:
                 err_str = str(pe)

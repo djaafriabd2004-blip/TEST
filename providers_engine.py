@@ -4,6 +4,7 @@ import aiohttp
 import uuid
 import time
 import json
+import re
 from urllib.parse import quote as url_quote
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -32,6 +33,85 @@ def parse_customer_emails(customer_email: Optional[Any]) -> List[str]:
     else:
         raw_items.extend(str(customer_email).replace(',', '\n').split('\n'))
     return [e.strip() for e in raw_items if e and e.strip()]
+
+
+def normalize_delivered_items(raw_items: Any, expected_quantity: Optional[int] = None) -> List[str]:
+    """
+    Normalizes provider delivery data (str or list) so multi-line / multi-part items
+    (e.g. Video URL + Redeem Link + Redeem Code for a single product) are NEVER split
+    into multiple separate order items exceeding `expected_quantity`.
+    """
+    exp_qty: Optional[int] = None
+    if expected_quantity is not None:
+        try:
+            exp_qty = max(1, int(expected_quantity))
+        except (TypeError, ValueError):
+            exp_qty = None
+
+    items: List[str] = []
+    if isinstance(raw_items, str):
+        text = raw_items.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not text:
+            return []
+        if exp_qty == 1:
+            return [text]
+        if exp_qty is not None and exp_qty > 1:
+            # 1. Prefer blank-line separated blocks when they match exact expected quantity
+            blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+            if len(blocks) == exp_qty:
+                return blocks
+            # 2. Try line-by-line split
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(lines) == exp_qty:
+                return lines
+            if len(lines) > exp_qty:
+                items = lines
+            elif len(lines) > 1:
+                # Multiple lines (< exp_qty): partial delivery or single multi-line block
+                items = lines
+            elif "," in text and "http://" not in text.lower() and "https://" not in text.lower():
+                parts = [p.strip() for p in text.split(",") if p.strip()]
+                if len(parts) == exp_qty and all(len(p.split()) <= 4 for p in parts):
+                    return parts
+                return [text]
+            else:
+                return [text]
+        else:
+            # Unknown expected_quantity: keep as a single intact string to avoid splitting multi-line credentials
+            return [text]
+    elif isinstance(raw_items, list):
+        for it in raw_items:
+            if isinstance(it, dict):
+                val = (
+                    it.get('account_data') or it.get('code') or it.get('credentials')
+                    or it.get('item') or it.get('key') or it.get('data')
+                )
+                s_val = str(val).strip() if val is not None else json.dumps(it, ensure_ascii=False)
+            else:
+                s_val = str(it).replace("\r\n", "\n").replace("\r", "\n").strip()
+            if s_val:
+                items.append(s_val)
+    elif raw_items is not None:
+        s_val = str(raw_items).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if s_val:
+            items = [s_val]
+
+    if not items:
+        return []
+
+    if exp_qty is not None and len(items) > exp_qty:
+        if exp_qty == 1:
+            return ["\n".join(items)]
+        if len(items) % exp_qty == 0:
+            chunk_size = len(items) // exp_qty
+            return [
+                "\n".join(items[i * chunk_size:(i + 1) * chunk_size])
+                for i in range(exp_qty)
+            ]
+        # Uneven surplus segments: keep first (exp_qty - 1) intact and merge tail so zero data is lost
+        return items[:exp_qty - 1] + ["\n".join(items[exp_qty - 1:])]
+
+    return items
 
 
 class BaseProviderAdapter:
@@ -431,7 +511,7 @@ class BaseProviderAdapter:
                                 except Exception:
                                     raw_txt = await resp.text()
                                     buy_data = {"credentials": raw_txt}
-                                return self._parse_delivery_data(buy_data, order_ref)
+                                return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                             elif resp.status == 422:
                                 # Fallback minimal payload retry in case provider rejects extra fields or expects strict schema
                                 custom_pid_k = (self.field_mapping.get("buy_pid_field") or "product_id").strip()
@@ -448,7 +528,7 @@ class BaseProviderAdapter:
                                         except Exception:
                                             raw_txt = await resp2.text()
                                             buy_data = {"credentials": raw_txt}
-                                        return self._parse_delivery_data(buy_data, order_ref)
+                                        return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                                     last_err = await self._parse_error_response(resp2)
                                     logger.warning(f"Provider {ep} 422 fallback returned status {resp2.status}: {last_err}")
                                 break
@@ -589,9 +669,14 @@ class BaseProviderAdapter:
             })
         return formatted
 
-    def _parse_delivery_data(self, buy_data: Dict[str, Any], ext_order_id: str) -> List[str]:
+    def _parse_delivery_data(
+        self,
+        buy_data: Dict[str, Any],
+        ext_order_id: str,
+        expected_quantity: Optional[int] = None,
+    ) -> List[str]:
         if not isinstance(buy_data, dict):
-            return [str(buy_data)]
+            return normalize_delivered_items(buy_data, expected_quantity=expected_quantity) or [str(buy_data)]
             
         deliv = buy_data.get('delivery')
         order = buy_data.get('order')
@@ -617,28 +702,21 @@ class BaseProviderAdapter:
             )
 
         if raw_creds is not None and not (isinstance(raw_creds, list) and len(raw_creds) == 0):
-            if isinstance(raw_creds, str):
-                if "\n" in raw_creds:
-                    return [item.strip() for item in raw_creds.split("\n") if item.strip()]
-                elif "," in raw_creds:
-                    return [item.strip() for item in raw_creds.split(",") if item.strip()]
-                else:
-                    return [raw_creds.strip()]
-            elif isinstance(raw_creds, list):
-                res = []
-                for it in raw_creds:
-                    if isinstance(it, dict):
-                        val = it.get('account_data') or it.get('code') or it.get('credentials') or it.get('item') or it.get('key') or it.get('data')
-                        if val is not None:
-                            res.append(str(val).strip())
-                        else:
-                            res.append(str(it))
-                    else:
-                        res.append(str(it).strip())
-                if res:
-                    return [r for r in res if r]
+            if isinstance(raw_creds, dict):
+                # Unwrap nested single-item object payloads cleanly
+                inner_val = (
+                    raw_creds.get('items') or raw_creds.get('delivered') or raw_creds.get('credentials')
+                    or raw_creds.get('account_data') or raw_creds.get('code') or raw_creds.get('key')
+                    or raw_creds.get('data')
+                )
+                normalized = normalize_delivered_items(
+                    inner_val if inner_val is not None else raw_creds,
+                    expected_quantity=expected_quantity,
+                )
             else:
-                return [str(raw_creds)]
+                normalized = normalize_delivered_items(raw_creds, expected_quantity=expected_quantity)
+            if normalized:
+                return normalized
         if isinstance(buy_data.get('activation'), dict) or buy_data.get('status') in ['paid', 'pending_invite', 'pending', 'processing']:
             act = buy_data.get('activation') if isinstance(buy_data.get('activation'), dict) else {}
             emails = act.get('emails') or ([act['email']] if act.get('email') else [])
@@ -1025,7 +1103,7 @@ class PandoraProviderAdapter(BaseProviderAdapter):
                                 if "Provider error:" in str(pe):
                                     raise pe
 
-                return self._parse_delivery_data(buy_data, order_ref)
+                return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
 
         if session:
             return await _req(session)
@@ -1149,7 +1227,7 @@ class AethelProviderAdapter(BaseProviderAdapter):
                     async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp:
                         if resp.status in [200, 201]:
                             buy_data = await resp.json()
-                            return self._parse_delivery_data(buy_data, order_ref)
+                            return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                         else:
                             last_err = await self._parse_error_response(resp)
                             if resp.status == 409 or "insufficient" in str(last_err).lower() or "stock" in str(last_err).lower():
@@ -1278,7 +1356,7 @@ class ProdSellerProviderAdapter(BaseProviderAdapter):
                     async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp:
                         if resp.status in [200, 201]:
                             buy_data = await resp.json(content_type=None)
-                            return self._parse_delivery_data(buy_data, order_ref)
+                            return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                         else:
                             last_err = await self._parse_error_response(resp)
                             err_l = str(last_err).lower()
@@ -1352,26 +1430,40 @@ class ShopDigitalProviderAdapter(BaseProviderAdapter):
         customer_email: Optional[Any] = None
     ) -> List[str]:
         prov_pid = str(provider_product_id).strip()
+        qty = max(1, int(quantity))
         order_ref = client_order_ref or f"BOT_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        headers = self.get_headers({"Idempotency-Key": order_ref})
         ep_list = self._get_custom_buy_endpoints([f"{self.base_url}/api/purchase"])
         ep = ep_list[0]
+        email_list = parse_customer_emails(customer_email) if customer_email else []
 
         async def _req(s):
             collected_items = []
-            for _ in range(int(quantity)):
+            for idx in range(qty):
+                iter_ref = order_ref if qty == 1 else f"{order_ref}_{idx}"
+                headers = self.get_headers({"Idempotency-Key": iter_ref})
                 payload = {
                     "product_id": prov_pid,
                     "quantity": 1,
                     "qty": 1,
-                    "external_order_id": f"{order_ref}_{len(collected_items)}"
+                    "external_order_id": iter_ref
                 }
                 self._apply_order_mapping(payload, prov_pid, prov_pid, 1)
+                if email_list:
+                    em = email_list[idx] if idx < len(email_list) else email_list[-1]
+                    payload["email"] = em
+                    payload["customer_email"] = em
                 async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=35, connect=10)) as resp:
                     if resp.status in [200, 201]:
-                        buy_data = await resp.json()
-                        delivered = self._parse_delivery_data(buy_data, order_ref)
-                        collected_items.extend(delivered)
+                        try:
+                            buy_data = await resp.json(content_type=None)
+                        except Exception:
+                            raw_txt = await resp.text()
+                            buy_data = {"credentials": raw_txt}
+                        # Each HTTP request purchases strictly 1 unit, so consolidate all lines/parts into 1 item
+                        delivered = self._parse_delivery_data(buy_data, iter_ref, expected_quantity=1)
+                        unit_item = "\n".join(str(x).strip() for x in delivered if str(x).strip())
+                        if unit_item:
+                            collected_items.append(unit_item)
                     else:
                         last_err = await self._parse_error_response(resp)
                         if not collected_items:
@@ -1447,7 +1539,7 @@ class SupabaseProviderAdapter(BaseProviderAdapter):
             async with s.post(url, headers=self.get_headers(), json=payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp:
                 if resp.status in [200, 201]:
                     buy_data = await resp.json()
-                    return self._parse_delivery_data(buy_data, order_ref)
+                    return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                 else:
                     last_err = await self._parse_error_response(resp)
                     raise Exception(f"Provider error: {last_err}")
@@ -1719,7 +1811,7 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                     async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp:
                         if resp.status in [200, 201]:
                             buy_data = await resp.json(content_type=None)
-                            return self._parse_delivery_data(buy_data, order_ref)
+                            return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                         elif resp.status == 422:
                             custom_pid_k = (self.field_mapping.get("buy_pid_field") or "product_id").strip()
                             custom_qty_k = (self.field_mapping.get("buy_qty_field") or "qty").strip()
@@ -1731,7 +1823,7 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                             async with s.post(ep, headers=headers, json=minimal_payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp2:
                                 if resp2.status in [200, 201]:
                                     buy_data = await resp2.json(content_type=None)
-                                    return self._parse_delivery_data(buy_data, order_ref)
+                                    return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                                 last_err = await self._parse_error_response(resp2)
                                 logger.warning(f"VenteBot {ep} 422 fallback returned status {resp2.status}: {last_err}")
                             continue
@@ -3639,20 +3731,10 @@ class DigitalCoreProviderAdapter(BaseProviderAdapter):
                                     _raise_mapped_error(resp.status, err_m)
 
                                 items = data.get("items")
-                                if isinstance(items, list) and items:
-                                    cleaned = []
-                                    for it in items:
-                                        if isinstance(it, dict):
-                                            val = it.get("key") or it.get("code") or it.get("credentials") or it.get("data") or it.get("item")
-                                            cleaned.append(str(val).strip() if val is not None else json.dumps(it, ensure_ascii=False))
-                                        else:
-                                            s_it = str(it).strip()
-                                            if s_it:
-                                                cleaned.append(s_it)
+                                if items is not None:
+                                    cleaned = normalize_delivered_items(items, expected_quantity=int(quantity))
                                     if cleaned:
                                         return cleaned
-                                elif isinstance(items, str) and items.strip():
-                                    return [ln.strip() for ln in items.splitlines() if ln.strip()]
 
                                 if data.get("success") is True:
                                     ord_id = data.get("order_id") or client_order_ref or "OK"
@@ -3992,12 +4074,10 @@ class WarzoneShopProviderAdapter(BaseProviderAdapter):
                                 items = data.get("products")
                                 if items is None:
                                     items = data.get("delivered_products") or data.get("items")
-                                if isinstance(items, list) and items:
-                                    cleaned = [str(it).strip() for it in items if str(it).strip()]
+                                if items is not None:
+                                    cleaned = normalize_delivered_items(items, expected_quantity=qty)
                                     if cleaned:
                                         return cleaned
-                                elif isinstance(items, str) and items.strip():
-                                    return [ln.strip() for ln in items.splitlines() if ln.strip()]
 
                                 ord_id = str(data.get("order_id") or "").strip()
                                 if ord_id:
