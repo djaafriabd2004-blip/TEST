@@ -965,6 +965,12 @@ async def send_message_with_retry(send_func, *args, retries=3, delay=1.5, **kwar
                     return await send_func(*working_args, **working_kwargs)
                 except Exception as inner_e:
                     inner_err = str(inner_e).lower()
+                    if any(perm in inner_err for perm in [
+                        "forbidden", "blocked by the user", "user is deactivated",
+                        "chat not found", "bot was kicked", "have no rights to send",
+                        "message is not modified"
+                    ]):
+                        raise inner_e
                     if ("effect" in inner_err) and "message_effect_id" in working_kwargs:
                         working_kwargs.pop("message_effect_id", None)
                         try:

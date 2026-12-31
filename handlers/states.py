@@ -46,6 +46,7 @@ class StockStates(StatesGroup):
 class AdminStates(StatesGroup):
     waiting_for_reply_text = State()
     waiting_for_broadcast = State()
+    waiting_for_broadcast_buttons = State()
     waiting_for_setting_value = State()
     waiting_for_discount_user_id = State()
     waiting_for_discount_percent = State()

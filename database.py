@@ -3612,6 +3612,69 @@ async def get_all_users():
         async with db.execute("SELECT user_id, language FROM users;") as cursor:
             return await cursor.fetchall()
 
+
+async def get_broadcast_audience_counts() -> dict:
+    """Returns exact recipient counts per broadcast target segment (excluding banned users)."""
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        async def _count(sql: str, params=()) -> int:
+            async with db.execute(sql, params) as cur:
+                row = await cur.fetchone()
+                return int(row[0] or 0) if row else 0
+
+        return {
+            "all": await _count("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0;"),
+            "buyers": await _count(
+                "SELECT COUNT(*) FROM users u WHERE COALESCE(u.is_banned, 0) = 0 "
+                "AND EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.user_id);"
+            ),
+            "with_balance": await _count(
+                "SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0 AND COALESCE(balance, 0) > 0;"
+            ),
+            "lang_ar": await _count(
+                "SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0 AND language = 'ar';"
+            ),
+            "lang_en": await _count(
+                "SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0 AND language = 'en';"
+            ),
+            "lang_ru": await _count(
+                "SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0 AND language = 'ru';"
+            ),
+        }
+
+
+async def get_broadcast_recipients(audience: str = "all") -> list:
+    """Returns list of non-banned user_id integers for the selected broadcast audience segment."""
+    aud = (audience or "all").strip().lower()
+    queries = {
+        "all": ("SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 ORDER BY user_id ASC;", ()),
+        "buyers": (
+            "SELECT user_id FROM users u WHERE COALESCE(u.is_banned, 0) = 0 "
+            "AND EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.user_id) ORDER BY u.user_id ASC;",
+            (),
+        ),
+        "with_balance": (
+            "SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 AND COALESCE(balance, 0) > 0 ORDER BY user_id ASC;",
+            (),
+        ),
+        "lang_ar": (
+            "SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 AND language = 'ar' ORDER BY user_id ASC;",
+            (),
+        ),
+        "lang_en": (
+            "SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 AND language = 'en' ORDER BY user_id ASC;",
+            (),
+        ),
+        "lang_ru": (
+            "SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 AND language = 'ru' ORDER BY user_id ASC;",
+            (),
+        ),
+    }
+    sql, params = queries.get(aud, queries["all"])
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        async with db.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+            return [int(r[0]) for r in rows if r and r[0] is not None]
+
 async def get_pending_blockchain_payments():
     async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
         await db.execute("PRAGMA busy_timeout = 30000;")

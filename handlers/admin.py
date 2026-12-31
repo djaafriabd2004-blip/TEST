@@ -835,8 +835,7 @@ async def msg_admin_settings_menu(message: Message, lang='en'):
 async def msg_admin_broadcast_trigger(message: Message, state: FSMContext, lang='en'):
     if not is_user_admin(message.from_user.id):
         return
-    await state.set_state(AdminStates.waiting_for_broadcast)
-    await message.answer(get_text('admin_broadcast_prompt', lang), parse_mode="Markdown")
+    await _open_broadcast_compose(message, state, lang=lang)
 
 @router.message(F.text.in_([
     get_text('btn_admin_back_to_menu', 'en'),
@@ -2931,14 +2930,287 @@ async def cb_admin_open_web_panel(callback: CallbackQuery, lang='en'):
         await callback.message.answer(admin_msg, reply_markup=builder.as_markup(), parse_mode="Markdown")
     await callback.answer()
 
-# --- Admin Broadcast ---
+# --- Admin Pro Broadcast Studio (Preview, Targeting, CTA Buttons, Async Engine) ---
+_BROADCAST_DRAFTS: Dict[int, Dict[str, Any]] = {}
+_ACTIVE_BROADCAST: Dict[str, Any] = {
+    "running": False,
+    "cancel_requested": False,
+    "total": 0,
+    "done": 0,
+    "sent": 0,
+    "failed": 0,
+    "started_at": 0.0,
+    "audience": "all",
+    "admin_id": None,
+}
+
+
+def _bc_audience_label(audience: str, lang: str = "ar") -> str:
+    labels = {
+        "ar": {
+            "all": "👥 جميع المستخدمين النشطين",
+            "buyers": "🛒 المشترون فقط (لديهم طلبات)",
+            "with_balance": "💰 أصحاب الرصيد (> $0)",
+            "lang_ar": "🇸🇦 المستخدمون بالعربية",
+            "lang_en": "🇺🇸 المستخدمون بالإنجليزية",
+            "lang_ru": "🇷🇺 المستخدمون بالروسية",
+        },
+        "ru": {
+            "all": "👥 Все активные пользователи",
+            "buyers": "🛒 Только покупатели",
+            "with_balance": "💰 С балансом (> $0)",
+            "lang_ar": "🇸🇦 Язык: Арабский",
+            "lang_en": "🇺🇸 Язык: Английский",
+            "lang_ru": "🇷🇺 Язык: Русский",
+        },
+        "en": {
+            "all": "👥 All Active Users",
+            "buyers": "🛒 Past Buyers Only",
+            "with_balance": "💰 Users with Balance (> $0)",
+            "lang_ar": "🇸🇦 Arabic Users",
+            "lang_en": "🇺🇸 English Users",
+            "lang_ru": "🇷🇺 Russian Users",
+        },
+    }
+    bucket = labels.get(lang, labels["en"])
+    return bucket.get(audience, bucket["all"])
+
+
+def _parse_broadcast_buttons_text(raw_text: str) -> list:
+    """
+    Parses lines like `Shop Now | https://t.me/mybot` or `Channel - https://t.me/ch`
+    into a list of (label, url) tuples (max 8 buttons).
+    """
+    buttons = []
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        sep = "|" if "|" in line else (" - " if " - " in line else None)
+        if not sep:
+            continue
+        label, url = line.split(sep, 1)
+        label = label.strip()[:60]
+        url = url.strip()
+        if not label or not url:
+            continue
+        if url.startswith("@") and len(url) > 1:
+            url = f"https://t.me/{url[1:]}"
+        elif url.lower().startswith("t.me/"):
+            url = f"https://{url}"
+        if not url.lower().startswith(("https://", "http://", "tg://")):
+            continue
+        buttons.append((label, url))
+        if len(buttons) >= 8:
+            break
+    return buttons
+
+
+def _build_broadcast_reply_markup(buttons: list):
+    if not buttons:
+        return None
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    rows = [[InlineKeyboardButton(text=lbl, url=u)] for lbl, u in buttons]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _format_progress_bar(done: int, total: int, width: int = 12) -> str:
+    if total <= 0:
+        return "░" * width + " 0%"
+    ratio = min(1.0, max(0.0, done / total))
+    filled = int(round(ratio * width))
+    return ("█" * filled) + ("░" * (width - filled)) + f" {int(ratio * 100)}%"
+
+
+def _format_duration_short(seconds: float, lang: str = "ar") -> str:
+    sec = max(0, int(round(seconds)))
+    mins, rem = divmod(sec, 60)
+    if lang == "ar":
+        return f"{mins}د {rem}ث" if mins > 0 else f"{rem}ث"
+    return f"{mins}m {rem}s" if mins > 0 else f"{rem}s"
+
+
+def _build_broadcast_panel(draft: Dict[str, Any], counts: Dict[str, int], lang: str = "ar"):
+    import html as _html
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    aud = draft.get("audience", "all")
+    target_count = int(counts.get(aud, 0))
+    mode = draft.get("mode", "copy")
+    pin = bool(draft.get("pin", False))
+    silent = bool(draft.get("silent", False))
+    buttons = draft.get("buttons") or []
+
+    aud_lbl = _bc_audience_label(aud, lang)
+    if lang == "ar":
+        mode_lbl = "📋 نسخ نظيف (Copy)" if mode == "copy" else "↪️ تحويل (Forward)"
+        pin_lbl = "🟢 مفعل" if pin else "⚪️ معطل"
+        silent_lbl = "🟢 مفعل" if silent else "⚪️ معطل"
+        if buttons:
+            btn_lines = "\n".join(f"  • {_html.escape(lbl)} → <code>{_html.escape(u)}</code>" for lbl, u in buttons)
+            btns_info = f"\n🔗 <b>الأزرار المرفقة ({len(buttons)}):</b>\n{btn_lines}"
+        else:
+            btns_info = "\n🔗 <b>الأزرار المرفقة:</b> لا يوجد"
+        fwd_note = (
+            "\n⚠️ <i>ملاحظة: وضع التحويل (Forward) لا يدعم الأزرار المرفقة؛ سيتم تجاهل الأزرار أو اختر وضع النسخ.</i>"
+            if (mode == "forward" and buttons) else ""
+        )
+        text = (
+            f"📣 <b>لوحة التحكم بالبث الجماعي</b>\n"
+            f"──────────────────\n"
+            f"🎯 <b>الجمهور المستهدف:</b> {_html.escape(aud_lbl)}\n"
+            f"👥 <b>عدد المستلمين:</b> <code>{target_count}</code> مستخدم\n"
+            f"⚙️ <b>النمط:</b> {mode_lbl}\n"
+            f"📌 <b>تثبيت الرسالة:</b> {pin_lbl}\n"
+            f"🔕 <b>إرسال صامت:</b> {silent_lbl}"
+            f"{btns_info}{fwd_note}\n\n"
+            f"<i>يمكنك معاينة الرسالة أو تعديل الخيارات أدناه قبل بدء الإرسال.</i>"
+        )
+    else:
+        mode_lbl = "📋 Clean Copy" if mode == "copy" else "↪️ Forward"
+        pin_lbl = "🟢 ON" if pin else "⚪️ OFF"
+        silent_lbl = "🟢 ON" if silent else "⚪️ OFF"
+        if buttons:
+            btn_lines = "\n".join(f"  • {_html.escape(lbl)} → <code>{_html.escape(u)}</code>" for lbl, u in buttons)
+            btns_info = f"\n🔗 <b>Attached Buttons ({len(buttons)}):</b>\n{btn_lines}"
+        else:
+            btns_info = "\n🔗 <b>Attached Buttons:</b> None"
+        fwd_note = (
+            "\n⚠️ <i>Note: Forward mode does not support inline buttons; switch to Copy mode to include buttons.</i>"
+            if (mode == "forward" and buttons) else ""
+        )
+        text = (
+            f"📣 <b>Broadcast Control Panel</b>\n"
+            f"──────────────────\n"
+            f"🎯 <b>Target Audience:</b> {_html.escape(aud_lbl)}\n"
+            f"👥 <b>Recipients:</b> <code>{target_count}</code> user(s)\n"
+            f"⚙️ <b>Mode:</b> {mode_lbl}\n"
+            f"📌 <b>Pin Message:</b> {pin_lbl}\n"
+            f"🔕 <b>Silent Send:</b> {silent_lbl}"
+            f"{btns_info}{fwd_note}\n\n"
+            f"<i>Review options or send yourself a test preview before broadcasting.</i>"
+        )
+
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=(f"🎯 تغيير الجمهور ({target_count})" if lang == "ar" else f"🎯 Target Audience ({target_count})"),
+        callback_data="bc_audience_menu",
+    )
+    builder.button(
+        text=("🛍️ + زر المتجر" if lang == "ar" else "🛍️ + Shop Button"),
+        callback_data="bc_add_shop_btn",
+    )
+    builder.button(
+        text=("🔗 أزرار مخصصة" if lang == "ar" else "🔗 Custom Buttons"),
+        callback_data="bc_add_custom_btns",
+    )
+    builder.button(
+        text=(f"📌 تثبيت: {'مفعل' if pin else 'معطل'}" if lang == "ar" else f"📌 Pin: {'ON' if pin else 'OFF'}"),
+        callback_data="bc_toggle_pin",
+    )
+    builder.button(
+        text=(f"🔕 صامت: {'مفعل' if silent else 'معطل'}" if lang == "ar" else f"🔕 Silent: {'ON' if silent else 'OFF'}"),
+        callback_data="bc_toggle_silent",
+    )
+    builder.button(
+        text=(f"⚙️ النمط: {'نسخ' if mode == 'copy' else 'تحويل'}" if lang == "ar" else f"⚙️ Mode: {'Copy' if mode == 'copy' else 'Forward'}"),
+        callback_data="bc_toggle_mode",
+    )
+    builder.button(
+        text=("🧪 إرسال تجريبي لي" if lang == "ar" else "🧪 Test Send to Me"),
+        callback_data="bc_test_self",
+    )
+    row_spec = [1, 2, 2, 2]
+    if buttons:
+        builder.button(
+            text=(f"🗑 إزالة الأزرار ({len(buttons)})" if lang == "ar" else f"🗑 Clear Buttons ({len(buttons)})"),
+            callback_data="bc_clear_btns",
+        )
+        row_spec.append(1)
+
+    builder.button(
+        text=(f"🚀 بدء الإرسال الآن ({target_count} مستخدم)" if lang == "ar" else f"🚀 Start Broadcast ({target_count} users)"),
+        callback_data="bc_confirm_send",
+        style="success",
+    )
+    builder.button(
+        text=("❌ إلغاء البث" if lang == "ar" else "❌ Cancel"),
+        callback_data="bc_cancel",
+        style="danger",
+    )
+    row_spec.extend([1, 1])
+    builder.adjust(*row_spec)
+    return text, builder.as_markup()
+
+
+async def _open_broadcast_compose(target_msg: Message, state: FSMContext, lang: str = "en"):
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    from database import get_broadcast_audience_counts
+
+    if _ACTIVE_BROADCAST.get("running"):
+        done = _ACTIVE_BROADCAST.get("done", 0)
+        total = _ACTIVE_BROADCAST.get("total", 0)
+        sent = _ACTIVE_BROADCAST.get("sent", 0)
+        failed = _ACTIVE_BROADCAST.get("failed", 0)
+        bar = _format_progress_bar(done, total)
+        kb = InlineKeyboardBuilder()
+        kb.button(
+            text="🛑 إيقاف البث الجاري" if lang == "ar" else "🛑 Stop Running Broadcast",
+            callback_data="bc_stop_running",
+            style="danger",
+        )
+        kb.adjust(1)
+        busy_txt = (
+            f"⏳ <b>يوجد بث جماعي قيد التنفيذ حالياً في الخلفية</b>\n\n"
+            f"<code>{bar}</code>\n"
+            f"📬 تم الإرسال: <code>{sent}</code> | ❌ فشل: <code>{failed}</code> | 👥 الإجمالي: <code>{total}</code>\n\n"
+            f"انتظر اكتماله أو أوقفه بالزر أدناه قبل بدء بث جديد."
+            if lang == "ar" else
+            f"⏳ <b>A broadcast is currently running in the background</b>\n\n"
+            f"<code>{bar}</code>\n"
+            f"📬 Sent: <code>{sent}</code> | ❌ Failed: <code>{failed}</code> | 👥 Total: <code>{total}</code>\n\n"
+            f"Wait for it to finish or stop it below before starting a new one."
+        )
+        await target_msg.answer(busy_txt, reply_markup=kb.as_markup(), parse_mode="HTML")
+        return
+
+    counts = await get_broadcast_audience_counts()
+    await state.set_state(AdminStates.waiting_for_broadcast)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ إلغاء" if lang == "ar" else "❌ Cancel", callback_data="bc_cancel", style="danger")
+    kb.adjust(1)
+
+    if lang == "ar":
+        prompt = (
+            f"📣 <b>البث الجماعي المطوّر</b>\n\n"
+            f"أرسل الآن الرسالة التي تريد بثّها (نص، صورة، فيديو، ملف، صوت، استفتاء، تنسيقات أو إيموجيات متحركة).\n\n"
+            f"👥 المستخدمون النشطون حالياً: <code>{counts['all']}</code>\n"
+            f"✨ <i>لن يتم الإرسال فوراً — ستظهر لك معاينة وخيارات الاستهداف والأزرار والتأكيد أولاً.</i>"
+        )
+    elif lang == "ru":
+        prompt = (
+            f"📣 <b>Улучшенная рассылка</b>\n\n"
+            f"Отправьте сообщение для рассылки (текст, фото, видео, документ, форматирование, премиум-эмодзи).\n\n"
+            f"👥 Активных пользователей: <code>{counts['all']}</code>\n"
+            f"✨ <i>Рассылка не начнётся сразу — сначала откроется предпросмотр и настройки.</i>"
+        )
+    else:
+        prompt = (
+            f"📣 <b>Pro Broadcast Studio</b>\n\n"
+            f"Send the message you want to broadcast (supports text, photos, videos, files, formatting, and custom emojis).\n\n"
+            f"👥 Active users: <code>{counts['all']}</code>\n"
+            f"✨ <i>Nothing is sent immediately — you will see a preview, audience targeting, CTA button options, and confirmation first.</i>"
+        )
+    await target_msg.answer(prompt, reply_markup=kb.as_markup(), parse_mode="HTML")
+
+
 @router.callback_query(F.data == "admin_broadcast")
 async def cb_admin_broadcast_trigger(callback: CallbackQuery, state: FSMContext, lang='en'):
     if not is_user_admin(callback.from_user.id):
         return
-    await state.set_state(AdminStates.waiting_for_broadcast)
-    await callback.message.answer(get_text('admin_broadcast_prompt', lang), parse_mode="Markdown")
+    await _open_broadcast_compose(callback.message, state, lang=lang)
     await callback.answer()
+
 
 @router.message(AdminStates.waiting_for_broadcast)
 async def process_admin_broadcast(message: Message, state: FSMContext, bot: Bot, lang='en'):
@@ -2946,45 +3218,591 @@ async def process_admin_broadcast(message: Message, state: FSMContext, bot: Bot,
     if not is_user_admin(user_id):
         await state.clear()
         return
-        
+
     await state.clear()
-    
-    users = await get_all_users()
-    if not users:
-        await message.answer("❌ No users found in the database.")
+    from database import get_broadcast_audience_counts
+    counts = await get_broadcast_audience_counts()
+    if counts.get("all", 0) <= 0:
+        await message.answer("❌ No active users found in the database.")
         return
-        
-    wait_msg = await message.answer(get_text('admin_broadcast_started', lang, count=len(users)), parse_mode="Markdown")
-    
-    success = 0
-    fail = 0
-    from utils import send_message_with_retry
-    import asyncio
-    
-    for u in users:
+
+    draft = {
+        "from_chat_id": message.chat.id,
+        "message_id": message.message_id,
+        "audience": "all",
+        "mode": "copy",
+        "pin": False,
+        "silent": False,
+        "buttons": [],
+    }
+    _BROADCAST_DRAFTS[user_id] = draft
+
+    # Send a clean preview copy so the admin sees exactly what users will receive
+    try:
+        preview_hdr = "👁 <b>معاينة الرسالة:</b>" if lang == "ar" else "👁 <b>Message Preview:</b>"
+        await message.answer(preview_hdr, parse_mode="HTML")
+        await bot.copy_message(chat_id=message.chat.id, from_chat_id=message.chat.id, message_id=message.message_id)
+    except Exception:
+        pass
+
+    panel_text, panel_kb = _build_broadcast_panel(draft, counts, lang=lang)
+    await message.answer(panel_text, reply_markup=panel_kb, parse_mode="HTML", disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "bc_cancel")
+async def cb_bc_cancel(callback: CallbackQuery, state: FSMContext, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    await state.clear()
+    _BROADCAST_DRAFTS.pop(callback.from_user.id, None)
+    msg = "❌ تم إلغاء البث الجماعي." if lang == "ar" else "❌ Broadcast cancelled."
+    try:
+        await callback.message.edit_text(msg, reply_markup=keyboards.get_admin_back_keyboard(lang))
+    except Exception:
+        await callback.message.answer(msg, reply_markup=keyboards.get_admin_back_keyboard(lang))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "bc_audience_menu")
+async def cb_bc_audience_menu(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    draft = _BROADCAST_DRAFTS.get(callback.from_user.id)
+    if not draft:
+        await callback.answer("⚠️ انتهت الجلسة، أرسل الرسالة مجدداً." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+    from database import get_broadcast_audience_counts
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    counts = await get_broadcast_audience_counts()
+    cur_aud = draft.get("audience", "all")
+    builder = InlineKeyboardBuilder()
+    for key in ("all", "buyers", "with_balance", "lang_ar", "lang_en", "lang_ru"):
+        mark = "✅ " if key == cur_aud else ""
+        lbl = f"{mark}{_bc_audience_label(key, lang)} ({counts.get(key, 0)})"
+        builder.button(text=lbl, callback_data=f"bc_set_aud_{key}")
+    builder.button(text=("🔙 رجوع للوحة البث" if lang == "ar" else "🔙 Back to Broadcast Panel"), callback_data="bc_back_panel")
+    builder.adjust(1)
+
+    hdr = (
+        "🎯 <b>اختر الجمهور المستهدف للبث الجماعي:</b>\n<i>(يتم استبعاد المستخدمين المحظورين تلقائياً)</i>"
+        if lang == "ar" else
+        "🎯 <b>Select Broadcast Target Audience:</b>\n<i>(Banned users are automatically excluded)</i>"
+    )
+    try:
+        await callback.message.edit_text(hdr, reply_markup=builder.as_markup(), parse_mode="HTML")
+    except Exception:
+        await callback.message.answer(hdr, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("bc_set_aud_"))
+async def cb_bc_set_audience(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    draft = _BROADCAST_DRAFTS.get(callback.from_user.id)
+    if not draft:
+        await callback.answer("⚠️ انتهت الجلسة." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+    aud = callback.data.replace("bc_set_aud_", "")
+    if aud not in ("all", "buyers", "with_balance", "lang_ar", "lang_en", "lang_ru"):
+        aud = "all"
+    draft["audience"] = aud
+    from database import get_broadcast_audience_counts
+    counts = await get_broadcast_audience_counts()
+    panel_text, panel_kb = _build_broadcast_panel(draft, counts, lang=lang)
+    try:
+        await callback.message.edit_text(panel_text, reply_markup=panel_kb, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception:
+        pass
+    await callback.answer("✅")
+
+
+@router.callback_query(F.data == "bc_back_panel")
+async def cb_bc_back_panel(callback: CallbackQuery, state: FSMContext, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    await state.clear()
+    draft = _BROADCAST_DRAFTS.get(callback.from_user.id)
+    if not draft:
+        await callback.answer("⚠️ انتهت الجلسة." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+    from database import get_broadcast_audience_counts
+    counts = await get_broadcast_audience_counts()
+    panel_text, panel_kb = _build_broadcast_panel(draft, counts, lang=lang)
+    try:
+        await callback.message.edit_text(panel_text, reply_markup=panel_kb, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception:
+        await callback.message.answer(panel_text, reply_markup=panel_kb, parse_mode="HTML", disable_web_page_preview=True)
+    await callback.answer()
+
+
+@router.callback_query(F.data.in_(["bc_toggle_pin", "bc_toggle_silent", "bc_toggle_mode", "bc_clear_btns", "bc_add_shop_btn"]))
+async def cb_bc_toggle_option(callback: CallbackQuery, bot: Bot, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    draft = _BROADCAST_DRAFTS.get(callback.from_user.id)
+    if not draft:
+        await callback.answer("⚠️ انتهت الجلسة." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+
+    action = callback.data
+    if action == "bc_toggle_pin":
+        draft["pin"] = not bool(draft.get("pin", False))
+    elif action == "bc_toggle_silent":
+        draft["silent"] = not bool(draft.get("silent", False))
+    elif action == "bc_toggle_mode":
+        draft["mode"] = "forward" if draft.get("mode", "copy") == "copy" else "copy"
+    elif action == "bc_clear_btns":
+        draft["buttons"] = []
+    elif action == "bc_add_shop_btn":
+        bot_username = ""
         try:
-            # Copy exact message (supports text, photos, videos, custom emojis, buttons, documents)
-            await message.copy_to(chat_id=u['user_id'])
-            success += 1
-        except Exception as e:
-            err_str = str(e).lower()
-            if "blocked" in err_str or "deactivated" in err_str:
-                fail += 1
-            else:
+            me = await bot.get_me()
+            bot_username = me.username or ""
+        except Exception:
+            pass
+        if not bot_username:
+            await callback.answer("❌ Could not resolve bot username.", show_alert=True)
+            return
+        shop_url = f"https://t.me/{bot_username}?start=inline_open"
+        shop_lbl = "🛍️ تصفح المتجر الآن" if lang == "ar" else "🛍️ Shop Now"
+        cur_btns = list(draft.get("buttons") or [])
+        if not any(u == shop_url for _, u in cur_btns):
+            cur_btns.append((shop_lbl, shop_url))
+        draft["buttons"] = cur_btns[:8]
+        draft["mode"] = "copy"
+
+    from database import get_broadcast_audience_counts
+    counts = await get_broadcast_audience_counts()
+    panel_text, panel_kb = _build_broadcast_panel(draft, counts, lang=lang)
+    try:
+        await callback.message.edit_text(panel_text, reply_markup=panel_kb, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception:
+        pass
+    await callback.answer("✅")
+
+
+@router.callback_query(F.data == "bc_add_custom_btns")
+async def cb_bc_add_custom_btns(callback: CallbackQuery, state: FSMContext, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    if callback.from_user.id not in _BROADCAST_DRAFTS:
+        await callback.answer("⚠️ انتهت الجلسة." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_for_broadcast_buttons)
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    kb = InlineKeyboardBuilder()
+    kb.button(text=("🔙 رجوع للوحة البث" if lang == "ar" else "🔙 Back"), callback_data="bc_back_panel")
+    kb.adjust(1)
+
+    prompt = (
+        "🔗 <b>أرسل الأزرار المخصصة (كل زر في سطر) بالصيغة التالية:</b>\n\n"
+        "<code>اسم الزر | https://example.com</code>\n"
+        "<code>قناة الأخبار | @your_channel</code>\n\n"
+        "<i>(يمكن إضافة حتى 8 أزرار رابط أسفل رسالة البث)</i>"
+        if lang == "ar" else
+        "🔗 <b>Send custom URL buttons (one per line) using this format:</b>\n\n"
+        "<code>Button Label | https://example.com</code>\n"
+        "<code>News Channel | @your_channel</code>\n\n"
+        "<i>(Up to 8 inline URL buttons supported)</i>"
+    )
+    await callback.message.answer(prompt, reply_markup=kb.as_markup(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_for_broadcast_buttons)
+async def process_broadcast_custom_buttons(message: Message, state: FSMContext, lang='en'):
+    user_id = message.from_user.id
+    if not is_user_admin(user_id):
+        await state.clear()
+        return
+    await state.clear()
+
+    draft = _BROADCAST_DRAFTS.get(user_id)
+    if not draft:
+        await message.answer("⚠️ انتهت جلسة البث، ابدأ من جديد." if lang == "ar" else "⚠️ Draft expired.")
+        return
+
+    parsed = _parse_broadcast_buttons_text(message.text or "")
+    if not parsed:
+        await message.answer(
+            "❌ لم يتم التعرف على أي زر صالح. استخدم الصيغة: `اسم الزر | https://...`"
+            if lang == "ar" else
+            "❌ No valid buttons found. Use format: `Button Label | https://...`",
+            parse_mode="Markdown",
+        )
+    else:
+        draft["buttons"] = parsed
+        draft["mode"] = "copy"
+
+    from database import get_broadcast_audience_counts
+    counts = await get_broadcast_audience_counts()
+    panel_text, panel_kb = _build_broadcast_panel(draft, counts, lang=lang)
+    await message.answer(panel_text, reply_markup=panel_kb, parse_mode="HTML", disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "bc_test_self")
+async def cb_bc_test_self(callback: CallbackQuery, bot: Bot, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    draft = _BROADCAST_DRAFTS.get(callback.from_user.id)
+    if not draft:
+        await callback.answer("⚠️ انتهت الجلسة." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+    try:
+        mode = draft.get("mode", "copy")
+        silent = bool(draft.get("silent", False))
+        markup = _build_broadcast_reply_markup(draft.get("buttons") or [])
+        if mode == "forward":
+            sent_m = await bot.forward_message(
+                chat_id=callback.from_user.id,
+                from_chat_id=draft["from_chat_id"],
+                message_id=draft["message_id"],
+                disable_notification=silent,
+            )
+        else:
+            sent_m = await bot.copy_message(
+                chat_id=callback.from_user.id,
+                from_chat_id=draft["from_chat_id"],
+                message_id=draft["message_id"],
+                reply_markup=markup,
+                disable_notification=silent,
+            )
+        if draft.get("pin") and getattr(sent_m, "message_id", None):
+            try:
+                await bot.pin_chat_message(
+                    chat_id=callback.from_user.id,
+                    message_id=sent_m.message_id,
+                    disable_notification=silent,
+                )
+            except Exception:
+                pass
+        await callback.answer("✅ تم إرسال النسخة التجريبية لك!" if lang == "ar" else "✅ Test broadcast sent to you!")
+    except Exception as e:
+        await callback.answer(f"❌ Failed: {str(e)[:120]}", show_alert=True)
+
+
+@router.callback_query(F.data == "bc_stop_running")
+async def cb_bc_stop_running(callback: CallbackQuery, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    if _ACTIVE_BROADCAST.get("running"):
+        _ACTIVE_BROADCAST["cancel_requested"] = True
+        await callback.answer("🛑 جاري إيقاف البث فوراً..." if lang == "ar" else "🛑 Stopping broadcast...")
+    else:
+        await callback.answer("ℹ️ لا يوجد بث نشط حالياً." if lang == "ar" else "ℹ️ No active broadcast.")
+
+
+async def _execute_pro_broadcast(
+    bot: Bot,
+    status_chat_id: int,
+    status_msg_id: int,
+    draft: Dict[str, Any],
+    recipient_ids: list,
+    lang: str = "ar",
+):
+    """
+    High-speed, non-blocking background broadcast worker:
+    - Bounded concurrency (Semaphore(15)) with smooth ~22 msg/s pacing
+    - Shared TelegramRetryAfter (FloodWait) coordination across all workers
+    - Zero wasted retries on permanent errors (blocked / chat not found / deactivated)
+    - Live progress bar + ETA + instant cancel support + detailed final breakdown
+    """
+    import time as _time
+    import html as _html
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    total = len(recipient_ids)
+    mode = draft.get("mode", "copy")
+    pin = bool(draft.get("pin", False))
+    silent = bool(draft.get("silent", False))
+    markup = _build_broadcast_reply_markup(draft.get("buttons") or []) if mode == "copy" else None
+    from_chat_id = draft["from_chat_id"]
+    src_msg_id = draft["message_id"]
+    aud_lbl = _bc_audience_label(draft.get("audience", "all"), lang)
+
+    start_ts = _time.monotonic()
+    stats = {
+        "done": 0,
+        "sent": 0,
+        "failed": 0,
+        "blocked": 0,
+        "not_found": 0,
+        "deactivated": 0,
+        "other": 0,
+        "pinned": 0,
+    }
+    flood_state = {"pause_until": 0.0}
+    sem = asyncio.Semaphore(15)
+
+    _ACTIVE_BROADCAST.update({
+        "running": True,
+        "cancel_requested": False,
+        "total": total,
+        "done": 0,
+        "sent": 0,
+        "failed": 0,
+        "started_at": start_ts,
+        "audience": draft.get("audience", "all"),
+        "admin_id": status_chat_id,
+    })
+
+    stop_kb_builder = InlineKeyboardBuilder()
+    stop_kb_builder.button(
+        text="🛑 إيقاف البث الآن" if lang == "ar" else "🛑 Stop Broadcast",
+        callback_data="bc_stop_running",
+        style="danger",
+    )
+    stop_kb_builder.adjust(1)
+    stop_kb = stop_kb_builder.as_markup()
+
+    async def _send_one(uid: int):
+        if _ACTIVE_BROADCAST.get("cancel_requested"):
+            return
+        async with sem:
+            if _ACTIVE_BROADCAST.get("cancel_requested"):
+                return
+            for attempt in range(3):
+                # Honor shared FloodWait cooldown if any worker received RetryAfter
+                wait_s = flood_state["pause_until"] - _time.monotonic()
+                if wait_s > 0:
+                    await asyncio.sleep(min(wait_s, 30.0))
+                if _ACTIVE_BROADCAST.get("cancel_requested"):
+                    return
                 try:
-                    b_text = message.text or message.caption or "Broadcast Message"
-                    await send_message_with_retry(bot.send_message, chat_id=u['user_id'], text=b_text, parse_mode="Markdown")
-                    success += 1
-                except Exception as inner_e:
-                    fail += 1
-                    logger.warning(f"Could not broadcast to {u['user_id']}: {inner_e}")
-                    
-        await asyncio.sleep(0.04)
-            
-    await wait_msg.edit_text(
-        get_text('admin_broadcast_finished', lang, success=success, failed=fail),
-        reply_markup=keyboards.get_admin_back_keyboard(lang),
-        parse_mode="Markdown"
+                    if mode == "forward":
+                        res_msg = await bot.forward_message(
+                            chat_id=uid,
+                            from_chat_id=from_chat_id,
+                            message_id=src_msg_id,
+                            disable_notification=silent,
+                        )
+                    else:
+                        res_msg = await bot.copy_message(
+                            chat_id=uid,
+                            from_chat_id=from_chat_id,
+                            message_id=src_msg_id,
+                            reply_markup=markup,
+                            disable_notification=silent,
+                        )
+                    stats["sent"] += 1
+                    if pin and getattr(res_msg, "message_id", None):
+                        try:
+                            await bot.pin_chat_message(
+                                chat_id=uid,
+                                message_id=res_msg.message_id,
+                                disable_notification=silent,
+                            )
+                            stats["pinned"] += 1
+                        except Exception:
+                            pass
+                    break
+                except TelegramRetryAfter as ra:
+                    delay_s = float(getattr(ra, "retry_after", 2) or 2) + 0.5
+                    flood_state["pause_until"] = max(flood_state["pause_until"], _time.monotonic() + delay_s)
+                    logger.warning(f"Broadcast FloodWait ({delay_s:.1f}s) triggered on user {uid}; pausing workers...")
+                    if attempt == 2:
+                        stats["failed"] += 1
+                        stats["other"] += 1
+                except Exception as exc:
+                    err_l = str(exc).lower()
+                    if "deactivated" in err_l or "deleted" in err_l:
+                        stats["failed"] += 1
+                        stats["deactivated"] += 1
+                        break
+                    if "chat not found" in err_l:
+                        stats["failed"] += 1
+                        stats["not_found"] += 1
+                        break
+                    if "blocked" in err_l or "forbidden" in err_l or "kicked" in err_l or "have no rights" in err_l:
+                        stats["failed"] += 1
+                        stats["blocked"] += 1
+                        break
+                    # Transient network/server glitch: 1 clean retry max
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    stats["failed"] += 1
+                    stats["other"] += 1
+                    logger.debug(f"Broadcast failed for {uid}: {exc}")
+                    break
+
+            stats["done"] += 1
+            _ACTIVE_BROADCAST["done"] = stats["done"]
+            _ACTIVE_BROADCAST["sent"] = stats["sent"]
+            _ACTIVE_BROADCAST["failed"] = stats["failed"]
+
+    last_ui_ts = _time.monotonic()
+
+    async def _refresh_progress(force: bool = False):
+        nonlocal last_ui_ts
+        now = _time.monotonic()
+        if not force and (now - last_ui_ts) < 2.5:
+            return
+        last_ui_ts = now
+        elapsed = max(0.1, now - start_ts)
+        speed = stats["done"] / elapsed
+        remaining = max(0, total - stats["done"])
+        eta_sec = (remaining / speed) if speed > 0.1 else 0
+        bar = _format_progress_bar(stats["done"], total)
+        if lang == "ar":
+            p_txt = (
+                f"🚀 <b>جاري البث الجماعي...</b>\n"
+                f"🎯 {_html.escape(aud_lbl)}\n\n"
+                f"<code>{bar}</code>\n"
+                f"✅ نجح: <code>{stats['sent']}</code>  |  ❌ فشل: <code>{stats['failed']}</code>\n"
+                f"⏳ المتبقي: <code>{remaining}</code> / <code>{total}</code>\n"
+                f"⚡ السرعة: <code>{speed:.1f}</code> رسالة/ث  |  ⏱️ المتوقع: <code>{_format_duration_short(eta_sec, lang)}</code>"
+            )
+        else:
+            p_txt = (
+                f"🚀 <b>Broadcast in progress...</b>\n"
+                f"🎯 {_html.escape(aud_lbl)}\n\n"
+                f"<code>{bar}</code>\n"
+                f"✅ Sent: <code>{stats['sent']}</code>  |  ❌ Failed: <code>{stats['failed']}</code>\n"
+                f"⏳ Remaining: <code>{remaining}</code> / <code>{total}</code>\n"
+                f"⚡ Speed: <code>{speed:.1f}</code> msg/s  |  ⏱️ ETA: <code>{_format_duration_short(eta_sec, lang)}</code>"
+            )
+        try:
+            await bot.edit_message_text(
+                chat_id=status_chat_id,
+                message_id=status_msg_id,
+                text=p_txt,
+                reply_markup=stop_kb,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    try:
+        batch_size = 20
+        for i in range(0, total, batch_size):
+            if _ACTIVE_BROADCAST.get("cancel_requested"):
+                break
+            batch = recipient_ids[i:i + batch_size]
+            batch_start = _time.monotonic()
+            await asyncio.gather(*(_send_one(uid) for uid in batch))
+            await _refresh_progress(force=False)
+            # Smoothly pace to ~20-25 msgs/sec to stay safely below Telegram's 30 msg/s limit
+            batch_elapsed = _time.monotonic() - batch_start
+            if i + batch_size < total and batch_elapsed < 0.85 and not _ACTIVE_BROADCAST.get("cancel_requested"):
+                await asyncio.sleep(0.85 - batch_elapsed)
+    finally:
+        was_cancelled = bool(_ACTIVE_BROADCAST.get("cancel_requested"))
+        _ACTIVE_BROADCAST["running"] = False
+        _ACTIVE_BROADCAST["cancel_requested"] = False
+
+    total_elapsed = max(0.1, _time.monotonic() - start_ts)
+    avg_speed = stats["done"] / total_elapsed
+    success_pct = (stats["sent"] / total * 100.0) if total > 0 else 0.0
+    pin_line_ar = f"\n📌 <b>تم التثبيت:</b> <code>{stats['pinned']}</code>" if pin else ""
+    pin_line_en = f"\n📌 <b>Pinned:</b> <code>{stats['pinned']}</code>" if pin else ""
+
+    if lang == "ar":
+        hdr = "🛑 <b>تم إيقاف البث الجماعي يدوياً</b>" if was_cancelled else "✅ <b>اكتمل البث الجماعي بنجاح!</b>"
+        summary = (
+            f"{hdr}\n"
+            f"──────────────────\n"
+            f"🎯 <b>الجمهور:</b> {_html.escape(aud_lbl)}\n"
+            f"👥 <b>إجمالي المستهدفين:</b> <code>{total}</code>\n"
+            f"📬 <b>تم الإرسال بنجاح:</b> <code>{stats['sent']}</code> ({success_pct:.1f}%)"
+            f"{pin_line_ar}\n"
+            f"❌ <b>فشل الإرسال:</b> <code>{stats['failed']}</code>\n"
+            f"   ├ 🚫 حظروا البوت: <code>{stats['blocked']}</code>\n"
+            f"   ├ 👻 محادثة غير موجودة: <code>{stats['not_found']}</code>\n"
+            f"   ├ 💀 حسابات محذوفة: <code>{stats['deactivated']}</code>\n"
+            f"   └ ⚠️ أخطاء أخرى: <code>{stats['other']}</code>\n\n"
+            f"⏱️ <b>المدة:</b> <code>{_format_duration_short(total_elapsed, lang)}</code>  |  ⚡ <b>السرعة:</b> <code>{avg_speed:.1f}</code> رسالة/ث"
+        )
+    else:
+        hdr = "🛑 <b>Broadcast Stopped Manually</b>" if was_cancelled else "✅ <b>Broadcast Completed!</b>"
+        summary = (
+            f"{hdr}\n"
+            f"──────────────────\n"
+            f"🎯 <b>Audience:</b> {_html.escape(aud_lbl)}\n"
+            f"👥 <b>Total Targeted:</b> <code>{total}</code>\n"
+            f"📬 <b>Successfully Sent:</b> <code>{stats['sent']}</code> ({success_pct:.1f}%)"
+            f"{pin_line_en}\n"
+            f"❌ <b>Failed:</b> <code>{stats['failed']}</code>\n"
+            f"   ├ 🚫 Blocked Bot: <code>{stats['blocked']}</code>\n"
+            f"   ├ 👻 Chat Not Found: <code>{stats['not_found']}</code>\n"
+            f"   ├ 💀 Deactivated: <code>{stats['deactivated']}</code>\n"
+            f"   └ ⚠️ Other Errors: <code>{stats['other']}</code>\n\n"
+            f"⏱️ <b>Duration:</b> <code>{_format_duration_short(total_elapsed, lang)}</code>  |  ⚡ <b>Speed:</b> <code>{avg_speed:.1f}</code> msg/s"
+        )
+
+    try:
+        await bot.edit_message_text(
+            chat_id=status_chat_id,
+            message_id=status_msg_id,
+            text=summary,
+            reply_markup=keyboards.get_admin_back_keyboard(lang),
+            parse_mode="HTML",
+        )
+    except Exception:
+        try:
+            await bot.send_message(
+                chat_id=status_chat_id,
+                text=summary,
+                reply_markup=keyboards.get_admin_back_keyboard(lang),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+@router.callback_query(F.data == "bc_confirm_send")
+async def cb_bc_confirm_send(callback: CallbackQuery, bot: Bot, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        return
+    if _ACTIVE_BROADCAST.get("running"):
+        await callback.answer("⏳ يوجد بث جماعي قيد التنفيذ بالفعل!" if lang == "ar" else "⏳ A broadcast is already running!", show_alert=True)
+        return
+    draft = _BROADCAST_DRAFTS.pop(callback.from_user.id, None)
+    if not draft:
+        await callback.answer("⚠️ انتهت جلسة البث، أرسل الرسالة مجدداً." if lang == "ar" else "⚠️ Draft expired.", show_alert=True)
+        return
+
+    from database import get_broadcast_recipients
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+    recipients = await get_broadcast_recipients(draft.get("audience", "all"))
+    if not recipients:
+        await callback.answer("❌ لا يوجد مستلمون في هذه الفئة!" if lang == "ar" else "❌ No recipients in this segment!", show_alert=True)
+        return
+
+    stop_kb = InlineKeyboardBuilder()
+    stop_kb.button(
+        text="🛑 إيقاف البث الآن" if lang == "ar" else "🛑 Stop Broadcast",
+        callback_data="bc_stop_running",
+        style="danger",
+    )
+    stop_kb.adjust(1)
+
+    start_txt = (
+        f"🚀 <b>بدأ البث الجماعي في الخلفية لـ <code>{len(recipients)}</code> مستخدم...</b>\n"
+        f"<i>يمكنك متابعة استخدام البوت بشكل طبيعي؛ سيتم تحديث التقدم تلقائياً هنا.</i>"
+        if lang == "ar" else
+        f"🚀 <b>Broadcast started in background to <code>{len(recipients)}</code> user(s)...</b>\n"
+        f"<i>You can keep using the bot normally; progress will update live here.</i>"
+    )
+    try:
+        status_msg = await callback.message.edit_text(start_txt, reply_markup=stop_kb.as_markup(), parse_mode="HTML")
+    except Exception:
+        status_msg = await callback.message.answer(start_txt, reply_markup=stop_kb.as_markup(), parse_mode="HTML")
+
+    await callback.answer("🚀")
+    asyncio.create_task(
+        _execute_pro_broadcast(
+            bot=bot,
+            status_chat_id=status_msg.chat.id,
+            status_msg_id=status_msg.message_id,
+            draft=draft,
+            recipient_ids=recipients,
+            lang=lang,
+        )
     )
 
 # --- Admin Payment Approval Handlers ---
