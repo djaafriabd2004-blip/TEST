@@ -1248,7 +1248,7 @@ async def build_available_products_messages(
 
 async def publish_available_products_catalog(
     bot,
-    target: str = "channel",
+    target: str = "users",
     lang: str = "en",
     refresh_stock: bool = False,
 ):
@@ -1382,9 +1382,9 @@ async def start_auto_catalog_post_loop(bot):
                     interval_hours = 5.0
                 interval_sec = interval_hours * 3600.0
 
-                target = (await get_setting("auto_catalog_post_target", "channel") or "channel").strip().lower()
+                target = (await get_setting("auto_catalog_post_target", "users") or "users").strip().lower()
                 if target not in ("channel", "users", "both"):
-                    target = "channel"
+                    target = "users"
 
                 last_ts_raw = (await get_setting("auto_catalog_last_post_ts", "0") or "0").strip()
                 try:

@@ -509,13 +509,13 @@ async def get_admin_settings_content(menu: str, lang: str = 'en'):
         cat_enabled = await get_setting("auto_catalog_post_enabled", "1")
         cat_icon = "🟢" if cat_enabled == "1" else "🔴"
         cat_hours = await get_setting("auto_catalog_post_hours", "5")
-        cat_target = (await get_setting("auto_catalog_post_target", "channel") or "channel").strip().lower()
+        cat_target = (await get_setting("auto_catalog_post_target", "users") or "users").strip().lower()
         target_labels = {
             "channel": "قناة الأخبار فقط / Channel" if lang == "ar" else "News Channel Only",
             "users": "مستخدمي البوت فقط / Bot Users" if lang == "ar" else "Bot Users Only",
             "both": "القناة + مستخدمي البوت / Both" if lang == "ar" else "Channel + Bot Users",
         }
-        target_disp = target_labels.get(cat_target, target_labels["channel"])
+        target_disp = target_labels.get(cat_target, target_labels["users"])
         
         channels_list = ""
         if force_join and force_join != "None":
@@ -2457,9 +2457,9 @@ async def cb_admin_toggle_auto_catalog_post(callback: CallbackQuery, lang='en'):
 async def cb_admin_cycle_catalog_post_target(callback: CallbackQuery, lang='en'):
     if not is_user_admin(callback.from_user.id):
         return
-    order = ["channel", "users", "both"]
-    cur = (await get_setting("auto_catalog_post_target", "channel") or "channel").strip().lower()
-    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "channel"
+    order = ["users", "channel", "both"]
+    cur = (await get_setting("auto_catalog_post_target", "users") or "users").strip().lower()
+    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "users"
     await set_setting("auto_catalog_post_target", nxt)
 
     names = {"channel": "قناة الأخبار فقط", "users": "مستخدمي البوت فقط", "both": "القناة + مستخدمي البوت"}

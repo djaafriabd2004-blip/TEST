@@ -400,7 +400,7 @@ async def db_init():
             'api_domain': '',
             'auto_catalog_post_enabled': '1',
             'auto_catalog_post_hours': '5',
-            'auto_catalog_post_target': 'channel',
+            'auto_catalog_post_target': 'users',
             'auto_catalog_last_post_ts': '0',
             'binance_api_proxy': '',
             'binance_api_base_url': 'https://api.binance.com',
@@ -455,6 +455,17 @@ async def db_init():
             
         # Clear legacy hardcoded railway domain if present so it auto-detects dynamically
         await db.execute("UPDATE settings SET value = '' WHERE key = 'api_domain' AND value = 'worker-production-53ca.up.railway.app';")
+
+        # One-time migration: switch auto available-products catalog summary target to bot users only
+        async with db.execute("SELECT value FROM settings WHERE key = 'migrated_catalog_target_users_only';") as mig_cur:
+            mig_row = await mig_cur.fetchone()
+        if not mig_row:
+            await db.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('auto_catalog_post_target', 'users');"
+            )
+            await db.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('migrated_catalog_target_users_only', '1');"
+            )
             
         # Clean up any invalid language codes in users table
         placeholders = ','.join('?' for _ in SUPPORTED_LANGUAGES)
