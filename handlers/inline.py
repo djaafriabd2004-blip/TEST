@@ -17,7 +17,14 @@ from aiogram.types import (
 
 from database import get_products, get_categories, get_all_stock_counts, get_setting
 from localization import alpha_sort_key
-from utils import get_product_name, get_product_desc, format_stock_display
+from utils import (
+    get_product_name,
+    get_product_desc,
+    format_stock_display,
+    contains_telegram_html,
+    sanitize_telegram_html,
+    strip_telegram_html,
+)
 import keyboards
 
 logger = logging.getLogger(__name__)
@@ -175,7 +182,8 @@ def _build_inline_results(
         if len(picker_title) > 95:
             picker_title = f"{status_dot} {prod_name[:78].rstrip()}… — ${price:.2f}"
 
-        desc_snippet = " ".join(prod_desc.split())
+        desc_plain = strip_telegram_html(prod_desc) if contains_telegram_html(prod_desc) else prod_desc
+        desc_snippet = " ".join(desc_plain.split())
         if len(desc_snippet) > 90:
             desc_snippet = desc_snippet[:87].rstrip() + "…"
 
@@ -192,12 +200,23 @@ def _build_inline_results(
         safe_name = html.escape(prod_name)
         desc_block = ""
         if prod_desc:
-            clipped_desc = prod_desc if len(prod_desc) <= 450 else (prod_desc[:447].rstrip() + "...")
-            safe_desc = html.escape(clipped_desc)
-            if len(clipped_desc) > 140 or "\n" in clipped_desc:
-                desc_block = f"\n<blockquote expandable>{safe_desc}</blockquote>\n"
+            if contains_telegram_html(prod_desc):
+                sanitized_inline, has_bq = sanitize_telegram_html(
+                    prod_desc, max_visible_chars=450, allow_tg_emoji=False
+                )
+                if has_bq:
+                    desc_block = f"\n{sanitized_inline}\n"
+                elif len(desc_plain) > 140 or "\n" in desc_plain:
+                    desc_block = f"\n<blockquote expandable>{sanitized_inline}</blockquote>\n"
+                else:
+                    desc_block = f"\n<blockquote>{sanitized_inline}</blockquote>\n"
             else:
-                desc_block = f"\n<blockquote>{safe_desc}</blockquote>\n"
+                clipped_desc = prod_desc if len(prod_desc) <= 450 else (prod_desc[:447].rstrip() + "...")
+                safe_desc = html.escape(clipped_desc)
+                if len(clipped_desc) > 140 or "\n" in clipped_desc:
+                    desc_block = f"\n<blockquote expandable>{safe_desc}</blockquote>\n"
+                else:
+                    desc_block = f"\n<blockquote>{safe_desc}</blockquote>\n"
 
         if lang == "ar":
             avail_line = f"🟢 متوفر الآن (<code>{html.escape(str(stock_disp))}</code>)" if has_stock else "🔴 غير متوفر حالياً (حجز مسبق متاح)"

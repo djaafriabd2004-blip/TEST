@@ -2,6 +2,8 @@ import asyncio
 import html
 import logging
 import json
+import re
+from typing import Optional, Tuple
 from aiogram.types import MessageEntity
 from localization import get_text
 
@@ -492,6 +494,206 @@ def get_utf16_len(text: str) -> int:
     """Returns length of text in UTF-16 code units (as required by Telegram Bot API)."""
     return len(text.encode('utf-16-le')) // 2
 
+
+_TG_HTML_DETECT_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler|tg-emoji|a|br|p|div|li|ul|ol|span)\b[^>]*>",
+    re.IGNORECASE,
+)
+_TG_EMOJI_TAG_RE = re.compile(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", re.IGNORECASE | re.DOTALL)
+
+
+def contains_telegram_html(text: str) -> bool:
+    """Returns True if `text` contains Telegram/HTML markup tags (e.g. from provider descriptions)."""
+    if not text or "<" not in text:
+        return False
+    return bool(_TG_HTML_DETECT_RE.search(text))
+
+
+def strip_tg_emoji_tags(text: str) -> str:
+    """Replaces `<tg-emoji emoji-id="...">X</tg-emoji>` with its fallback unicode emoji `X`."""
+    if not text or "<tg-emoji" not in text.lower():
+        return text or ""
+    return _TG_EMOJI_TAG_RE.sub(r"\1", text)
+
+
+def strip_telegram_html(text: str) -> str:
+    """Converts Telegram/HTML markup cleanly into readable plain text (preserving emoji fallbacks)."""
+    if not text:
+        return ""
+    if "<" not in text and "&" not in text:
+        return text
+    s = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    s = re.sub(r"</(?:blockquote|p|div|li|pre)>", "\n", s, flags=re.IGNORECASE)
+    s = _TG_EMOJI_TAG_RE.sub(r"\1", s)
+    s = re.sub(
+        r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler|tg-emoji|a|br|p|div|li|ul|ol|span|h[1-6])\b[^>]*>",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = html.unescape(s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def sanitize_telegram_html(
+    raw_html: str,
+    max_visible_chars: int = 2800,
+    allow_tg_emoji: Optional[bool] = None,
+) -> tuple[str, bool]:
+    """
+    Safely parses and sanitizes provider-supplied Telegram/HTML descriptions using HTMLParser:
+    - Keeps ONLY valid Telegram Bot API HTML tags (b, strong, i, em, u, ins, s, strike, del,
+      code, pre, tg-spoiler, blockquote [expandable], safe a[href], numeric tg-emoji[emoji-id]).
+    - Prevents forbidden nested `<blockquote>` tags and nested formatting inside `<code>`/`<pre>`.
+    - Safely truncates by visible text length and auto-closes all open tags in LIFO order so
+      broken/unbalanced HTML can NEVER cause a Telegram parse error.
+    Returns `(sanitized_html, has_blockquote)`.
+    """
+    from html.parser import HTMLParser
+
+    if not raw_html:
+        return "", False
+
+    if allow_tg_emoji is None:
+        try:
+            from database import is_custom_emojis_enabled
+            allow_tg_emoji = bool(is_custom_emojis_enabled())
+        except Exception:
+            allow_tg_emoji = True
+
+    allowed_simple = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "tg-spoiler"}
+    block_break_tags = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6"}
+    drop_wrapper_tags = {"span", "ul", "ol", "section", "article", "header", "footer", "body", "html"}
+
+    class _TgHtmlSanitizer(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.out: list[str] = []
+            self.stack: list[str] = []
+            self.visible_len: int = 0
+            self.truncated: bool = False
+            self.has_blockquote: bool = False
+
+        def _in_code_or_pre(self) -> bool:
+            return any(t in ("code", "pre") for t in self.stack)
+
+        def _in_blockquote(self) -> bool:
+            return "blockquote" in self.stack
+
+        def _emit_text(self, txt: str):
+            if not txt or self.truncated:
+                return
+            remaining = max_visible_chars - self.visible_len
+            if remaining <= 0:
+                self.truncated = True
+                return
+            if len(txt) > remaining:
+                chunk = txt[:remaining].rstrip()
+                self.out.append(html.escape(chunk, quote=False) + "...")
+                self.visible_len = max_visible_chars
+                self.truncated = True
+            else:
+                self.out.append(html.escape(txt, quote=False))
+                self.visible_len += len(txt)
+
+        def handle_starttag(self, tag: str, attrs):
+            if self.truncated:
+                return
+            t = tag.lower()
+            attr_map = {str(k).lower(): ("" if v is None else str(v)) for k, v in attrs}
+
+            if t == "br":
+                self._emit_text("\n")
+                return
+            if t in block_break_tags:
+                if self.out and not self.out[-1].endswith("\n"):
+                    self._emit_text("\n")
+                return
+            if t in drop_wrapper_tags:
+                return
+
+            if t == "blockquote":
+                if self._in_blockquote() or self._in_code_or_pre():
+                    # Telegram forbids nested blockquotes or blockquote inside code/pre
+                    if self.out and not self.out[-1].endswith("\n"):
+                        self._emit_text("\n")
+                    return
+                self.has_blockquote = True
+                is_exp = "expandable" in attr_map
+                self.out.append("<blockquote expandable>" if is_exp else "<blockquote>")
+                self.stack.append("blockquote")
+                return
+
+            if t == "tg-emoji":
+                if not allow_tg_emoji or self._in_code_or_pre():
+                    return
+                eid = (attr_map.get("emoji-id") or "").strip()
+                if eid.isdigit() and len(eid) >= 10:
+                    self.out.append(f'<tg-emoji emoji-id="{eid}">')
+                    self.stack.append("tg-emoji")
+                return
+
+            if t == "a":
+                if self._in_code_or_pre():
+                    return
+                href = (attr_map.get("href") or "").strip()
+                if href.lower().startswith(("http://", "https://", "tg://", "mailto:")):
+                    self.out.append(f'<a href="{html.escape(href, quote=True)}">')
+                    self.stack.append("a")
+                return
+
+            if t in allowed_simple:
+                if self._in_code_or_pre():
+                    # Allow only <code class="language-..."> directly inside <pre>
+                    if t == "code" and self.stack and self.stack[-1] == "pre":
+                        self.out.append("<code>")
+                        self.stack.append("code")
+                    return
+                self.out.append(f"<{t}>")
+                self.stack.append(t)
+                return
+
+            # Unknown tag (e.g., literal placeholder `<email>`): preserve safely escaped
+            raw_txt = self.get_starttag_text()
+            if raw_txt:
+                self._emit_text(raw_txt)
+
+        def handle_endtag(self, tag: str):
+            t = tag.lower()
+            if t in block_break_tags:
+                if not self.truncated and self.out and not self.out[-1].endswith("\n"):
+                    self._emit_text("\n")
+                return
+            if t in drop_wrapper_tags or t == "br":
+                return
+            if self._in_code_or_pre() and t not in ("code", "pre"):
+                # Inner formatting tags inside <code>/<pre> were skipped on open; ignore matching close
+                return
+            if t in self.stack:
+                # Close tags up to the matching opening tag cleanly in LIFO order
+                while self.stack:
+                    top = self.stack.pop()
+                    self.out.append(f"</{top}>")
+                    if top == t:
+                        break
+
+        def handle_data(self, data: str):
+            self._emit_text(data)
+
+        def finalize(self) -> str:
+            while self.stack:
+                top = self.stack.pop()
+                self.out.append(f"</{top}>")
+            res = "".join(self.out).strip()
+            res = re.sub(r"\n{3,}", "\n\n", res)
+            return res
+
+    parser = _TgHtmlSanitizer()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.finalize(), parser.has_blockquote
+
 def format_stock_display(stock_count, product=None) -> str:
     """Display ♾️ instead of 999 for slot/unlimited provider products."""
     try:
@@ -570,22 +772,36 @@ def format_product_message(product, lang, stock_count, discount_pct=0.0, custom_
 
         escaped_name = html.escape(str(name or ""))
         desc_clean = (desc or "").strip()
-        if len(desc_clean) > 3000:
-            desc_clean = desc_clean[:3000] + "..."
-        escaped_desc = html.escape(desc_clean)
 
         if desc_clean:
-            is_long_desc = len(desc_clean) > 100 or desc_clean.count("\n") >= 2
             if lang == 'ar':
                 desc_label = "📝 <b>الوصف والتفاصيل:</b>"
             elif lang == 'ru':
                 desc_label = "📝 <b>Описание и детали:</b>"
             else:
                 desc_label = "📝 <b>Description &amp; Details:</b>"
-            if is_long_desc:
-                desc_line = f"\n\n{desc_label}\n<blockquote expandable>{escaped_desc}</blockquote>"
+
+            if contains_telegram_html(desc_clean):
+                sanitized_desc, has_blockquote = sanitize_telegram_html(desc_clean, max_visible_chars=2800)
+                plain_preview = strip_telegram_html(sanitized_desc)
+                if has_blockquote:
+                    # Provider already styled description in <blockquote> card(s); never double-wrap!
+                    desc_line = f"\n\n{desc_label}\n{sanitized_desc}"
+                else:
+                    is_long_desc = len(plain_preview) > 100 or plain_preview.count("\n") >= 2
+                    if is_long_desc:
+                        desc_line = f"\n\n{desc_label}\n<blockquote expandable>{sanitized_desc}</blockquote>"
+                    else:
+                        desc_line = f"\n\n{desc_label} {sanitized_desc}"
             else:
-                desc_line = f"\n\n{desc_label} {escaped_desc}"
+                if len(desc_clean) > 3000:
+                    desc_clean = desc_clean[:3000] + "..."
+                escaped_desc = html.escape(desc_clean)
+                is_long_desc = len(desc_clean) > 100 or desc_clean.count("\n") >= 2
+                if is_long_desc:
+                    desc_line = f"\n\n{desc_label}\n<blockquote expandable>{escaped_desc}</blockquote>"
+                else:
+                    desc_line = f"\n\n{desc_label} {escaped_desc}"
         else:
             desc_line = ""
 
@@ -736,7 +952,15 @@ async def send_message_with_retry(send_func, *args, retries=3, delay=1.5, **kwar
                     except Exception as emoji_kb_e:
                         logger.warning(f"Retry without custom emojis failed: {emoji_kb_e}")
             if ("can't parse entities" in err_str or "entity" in err_str or "find end of the entity" in err_str) and "parse_mode" in working_kwargs:
+                orig_pm = str(working_kwargs.get("parse_mode") or "").upper()
                 working_kwargs["parse_mode"] = None
+                if orig_pm == "HTML":
+                    for txt_key in ("text", "caption"):
+                        if isinstance(working_kwargs.get(txt_key), str):
+                            working_kwargs[txt_key] = strip_telegram_html(working_kwargs[txt_key])
+                    for a_idx, a_val in enumerate(working_args):
+                        if isinstance(a_val, str):
+                            working_args[a_idx] = strip_telegram_html(a_val)
                 try:
                     return await send_func(*working_args, **working_kwargs)
                 except Exception as inner_e:

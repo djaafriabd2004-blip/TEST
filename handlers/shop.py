@@ -257,11 +257,26 @@ async def cb_product_view(callback: CallbackQuery, lang='en'):
                 logger.warning(f"edit_text with entities failed: {e}, falling back to plain text")
                 await callback.message.edit_text(text, reply_markup=kb, parse_mode=None)
         else:
+            from utils import strip_tg_emoji_tags, strip_telegram_html
             try:
                 await callback.message.edit_text(text, reply_markup=kb, parse_mode=parse_mode)
             except Exception as e:
-                logger.warning(f"edit_text with parse_mode={parse_mode} failed: {e}, falling back to plain text")
-                await callback.message.edit_text(text, reply_markup=kb, parse_mode=None)
+                if "message is not modified" in str(e).lower():
+                    pass
+                else:
+                    logger.warning(f"edit_text with parse_mode={parse_mode} failed: {e}")
+                    sent_fallback = False
+                    if parse_mode == "HTML" and "<tg-emoji" in text.lower():
+                        try:
+                            await callback.message.edit_text(
+                                strip_tg_emoji_tags(text), reply_markup=kb, parse_mode="HTML"
+                            )
+                            sent_fallback = True
+                        except Exception as e2:
+                            logger.warning(f"edit_text retry without tg-emoji failed: {e2}")
+                    if not sent_fallback:
+                        plain_text = strip_telegram_html(text) if parse_mode == "HTML" else text
+                        await callback.message.edit_text(plain_text, reply_markup=kb, parse_mode=None)
     except Exception as outer_err:
         logger.error(f"Error in cb_product_view: {outer_err}")
     finally:

@@ -96,10 +96,20 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot, db_user=
                         except Exception:
                             await message.answer(p_text, reply_markup=p_kb, parse_mode=None)
                     else:
+                        from utils import strip_tg_emoji_tags, strip_telegram_html
                         try:
                             await message.answer(p_text, reply_markup=p_kb, parse_mode=p_parse_mode)
                         except Exception:
-                            await message.answer(p_text, reply_markup=p_kb, parse_mode=None)
+                            sent_fallback = False
+                            if p_parse_mode == "HTML" and "<tg-emoji" in p_text.lower():
+                                try:
+                                    await message.answer(strip_tg_emoji_tags(p_text), reply_markup=p_kb, parse_mode="HTML")
+                                    sent_fallback = True
+                                except Exception:
+                                    pass
+                            if not sent_fallback:
+                                plain_p = strip_telegram_html(p_text) if p_parse_mode == "HTML" else p_text
+                                await message.answer(plain_p, reply_markup=p_kb, parse_mode=None)
             except Exception as dl_err:
                 logger.warning(f"Failed to open deep-linked product {raw_pid}: {dl_err}")
     elif start_arg == "inline_open":
