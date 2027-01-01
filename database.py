@@ -466,6 +466,23 @@ async def db_init():
             await db.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES ('migrated_catalog_target_users_only', '1');"
             )
+
+        # Initialize display-only welcome card sales offset if real order count is under 6000
+        # (Never inserts fake orders or alters real admin statistics/revenue)
+        async with db.execute("SELECT value FROM settings WHERE key = 'welcome_sales_offset';") as off_cur:
+            off_row = await off_cur.fetchone()
+        if not off_row:
+            async with db.execute("SELECT COUNT(*) FROM orders;") as ord_cnt_cur:
+                ord_cnt_row = await ord_cnt_cur.fetchone()
+                real_orders_cnt = int(ord_cnt_row[0] or 0) if ord_cnt_row else 0
+            init_offset = "6000" if real_orders_cnt < 6000 else "0"
+            await db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES ('welcome_sales_offset', ?);",
+                (init_offset,),
+            )
+        await db.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_proofs_sales_count', '0');"
+        )
             
         # Clean up any invalid language codes in users table
         placeholders = ','.join('?' for _ in SUPPORTED_LANGUAGES)

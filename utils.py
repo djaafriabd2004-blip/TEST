@@ -1075,6 +1075,12 @@ async def start_auto_sales_proof_loop(bot):
             ])
 
             await send_message_with_retry(bot.send_message, chat_id=news_channel, text=sale_text, parse_mode="HTML", reply_markup=kb)
+            try:
+                from database import set_setting
+                cur_proof_cnt = int(str(await get_setting("auto_proofs_sales_count", "0") or "0").strip())
+                await set_setting("auto_proofs_sales_count", str(cur_proof_cnt + int(qty)))
+            except Exception:
+                pass
             proof_logger.info(f"Auto sales proof published for product: {prod_name_en} (x{qty}) to {news_channel}")
         except Exception as e:
             proof_logger.error(f"Error in auto sales proof loop: {e}")
@@ -1537,7 +1543,16 @@ async def build_welcome_text(user_id: int, first_name: str, lang: str = "en", db
     e_store = _em("store")
     e_verified = _em("verified")
     total_prods = stats.get("total_products", 0)
-    total_sold = stats.get("total_sold", 0)
+    real_total_sold = int(stats.get("total_sold", 0) or 0)
+    try:
+        sales_offset = max(0, int(str(await get_setting("welcome_sales_offset", "0") or "0").strip()))
+    except (TypeError, ValueError):
+        sales_offset = 0
+    try:
+        proofs_sales = max(0, int(str(await get_setting("auto_proofs_sales_count", "0") or "0").strip()))
+    except (TypeError, ValueError):
+        proofs_sales = 0
+    total_sold = real_total_sold + sales_offset + proofs_sales
 
     store_stats_block = ""
     if total_prods > 0:
