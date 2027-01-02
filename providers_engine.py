@@ -190,11 +190,19 @@ def normalize_delivered_items(raw_items: Any, expected_quantity: Optional[int] =
     elif isinstance(raw_items, list):
         for it in raw_items:
             if isinstance(it, dict):
-                val = (
-                    it.get('account_data') or it.get('code') or it.get('credentials')
-                    or it.get('item') or it.get('key') or it.get('data')
-                )
-                s_val = str(val).strip() if val is not None else json.dumps(it, ensure_ascii=False)
+                acc = str(it.get('account') or '').strip()
+                pwd = str(it.get('password') or '').strip()
+                if acc and pwd:
+                    extra = str(it.get('additional_info') or it.get('extra') or it.get('notes') or '').strip()
+                    s_val = f"{acc}:{pwd}" + (f" | {extra}" if extra else "")
+                else:
+                    val = (
+                        it.get('account_data') or it.get('code') or it.get('credentials')
+                        or it.get('item') or it.get('key') or it.get('license_key')
+                        or it.get('serial') or it.get('value') or it.get('content')
+                        or it.get('secret') or it.get('token') or it.get('data')
+                    )
+                    s_val = str(val).strip() if val is not None else json.dumps(it, ensure_ascii=False)
             else:
                 s_val = str(it).replace("\r\n", "\n").replace("\r", "\n").strip()
             if s_val:
@@ -619,6 +627,7 @@ class BaseProviderAdapter:
                                 except Exception:
                                     raw_txt = await resp.text()
                                     buy_data = {"credentials": raw_txt}
+                                buy_data = await self._poll_processing_order(s, ep, headers, buy_data)
                                 return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                             elif resp.status == 422:
                                 # Fallback minimal payload retry in case provider rejects extra fields or expects strict schema
@@ -636,6 +645,7 @@ class BaseProviderAdapter:
                                         except Exception:
                                             raw_txt = await resp2.text()
                                             buy_data = {"credentials": raw_txt}
+                                        buy_data = await self._poll_processing_order(s, ep, headers, buy_data)
                                         return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                                     last_err = await self._parse_error_response(resp2)
                                     logger.warning(f"Provider {ep} 422 fallback returned status {resp2.status}: {last_err}")
@@ -669,6 +679,7 @@ class BaseProviderAdapter:
                         if (
                             "Out of stock" in str(ep_err)
                             or "Provider balance insufficient" in str(ep_err)
+                            or "Provider error:" in str(ep_err)
                             or "email" in str(ep_err).lower()
                             or is_provider_rate_limit_error(ep_err)
                         ):
@@ -786,6 +797,160 @@ class BaseProviderAdapter:
             })
         return formatted
 
+    @staticmethod
+    def _extract_raw_delivery_payload(buy_data: Dict[str, Any]) -> Any:
+        """Extracts raw credentials/items/keys from any standard or nested provider order payload."""
+        if not isinstance(buy_data, dict):
+            return buy_data
+
+        def _non_empty(val: Any) -> bool:
+            if val is None:
+                return False
+            if isinstance(val, (list, dict, str)) and len(val) == 0:
+                return False
+            return True
+
+        key_names = (
+            "items", "delivered", "deliveredKeys", "deliveredKey",
+            "delivered_products", "delivered_items", "keys", "license_keys",
+            "codes", "credentials", "accounts", "deliveredAccount",
+            "delivered_accounts", "products", "serials", "content",
+        )
+
+        # 1. Check nested container objects (`delivery`, `order`, `data`) first
+        for container_key in ("delivery", "order", "data"):
+            container = buy_data.get(container_key)
+            if isinstance(container, list) and len(container) > 0:
+                return container
+            if isinstance(container, dict):
+                # Nested delivery inside order/data (e.g. data.delivery.items or order.delivery.items)
+                sub_deliv = container.get("delivery")
+                if isinstance(sub_deliv, dict):
+                    for k in key_names:
+                        if _non_empty(sub_deliv.get(k)):
+                            return sub_deliv[k]
+                elif isinstance(sub_deliv, list) and len(sub_deliv) > 0:
+                    return sub_deliv
+                for k in key_names:
+                    if _non_empty(container.get(k)):
+                        return container[k]
+
+        # 2. Check top-level keys
+        for k in key_names:
+            if _non_empty(buy_data.get(k)):
+                return buy_data[k]
+
+        # 3. Fallback: if `data` itself is a non-empty string
+        if isinstance(buy_data.get("data"), str) and buy_data["data"].strip():
+            return buy_data["data"]
+
+        return None
+
+    @staticmethod
+    def _extract_order_id_from_payload(buy_data: Dict[str, Any]) -> Optional[str]:
+        if not isinstance(buy_data, dict):
+            return None
+        for container in (buy_data, buy_data.get("order"), buy_data.get("data")):
+            if isinstance(container, dict):
+                for k in ("id", "order_id", "orderId", "order_ref", "orderCode", "reference"):
+                    val = container.get(k)
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+        return None
+
+    @staticmethod
+    def _extract_order_status_from_payload(buy_data: Dict[str, Any]) -> str:
+        if not isinstance(buy_data, dict):
+            return ""
+        for container in (buy_data, buy_data.get("order"), buy_data.get("data")):
+            if isinstance(container, dict):
+                st = container.get("status")
+                if st:
+                    return str(st).strip().lower()
+        return ""
+
+    async def _poll_processing_order(
+        self,
+        s: aiohttp.ClientSession,
+        create_ep: str,
+        headers: Dict[str, str],
+        buy_data: Any,
+        max_attempts: int = 10,
+        poll_interval: float = 2.0,
+    ) -> Any:
+        """
+        If a provider responds with an async status ('processing', 'pending', 'queued', 'in_progress')
+        and no delivered keys yet, automatically polls the order detail endpoint so the real keys
+        are delivered instead of returning a raw '(PROCESSING)' placeholder.
+        """
+        if not isinstance(buy_data, dict):
+            return buy_data
+        status_l = self._extract_order_status_from_payload(buy_data)
+        if status_l in ("failed", "cancelled", "canceled", "refunded", "rejected"):
+            fail_msg = buy_data.get("failure_message") or buy_data.get("error") or buy_data.get("message") or f"Order {status_l} at provider"
+            raise Exception(f"Provider error: {fail_msg}")
+
+        # Already has delivered keys/items -> no polling needed
+        if self._extract_raw_delivery_payload(buy_data) is not None:
+            return buy_data
+
+        if status_l not in ("processing", "pending", "queued", "in_progress", "paid"):
+            return buy_data
+
+        ord_id = self._extract_order_id_from_payload(buy_data)
+        if not ord_id:
+            return buy_data
+
+        ep_clean = str(create_ep or "").split("?")[0].rstrip("/")
+        candidates = []
+        if ep_clean:
+            candidates.append(f"{ep_clean}/{ord_id}")
+            candidates.append(f"{ep_clean}/{ord_id}/delivery")
+        for suffix in (
+            f"/api/v1/orders/{ord_id}",
+            f"/v1/orders/{ord_id}",
+            f"/api/orders/{ord_id}",
+            f"/orders/{ord_id}",
+            f"/api/reseller/orders/{ord_id}",
+            f"/reseller/orders/{ord_id}",
+            f"/api/v1/purchases/{ord_id}",
+            f"/v1/purchases/{ord_id}",
+        ):
+            u = f"{self.base_url}{suffix}"
+            if u not in candidates:
+                candidates.append(u)
+
+        working_ep = None
+        for attempt in range(max_attempts):
+            await asyncio.sleep(poll_interval)
+            probe_list = [working_ep] if working_ep else candidates
+            got_response = False
+            for poll_url in probe_list:
+                try:
+                    async with s.get(poll_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as o_resp:
+                        if o_resp.status == 200:
+                            o_data = await o_resp.json(content_type=None)
+                            if isinstance(o_data, dict):
+                                working_ep = poll_url
+                                got_response = True
+                                o_stat = self._extract_order_status_from_payload(o_data)
+                                if o_stat in ("failed", "cancelled", "canceled", "refunded", "rejected"):
+                                    fail_msg = o_data.get("failure_message") or o_data.get("error") or o_data.get("message") or f"Order {o_stat} at provider"
+                                    raise Exception(f"Provider error: {fail_msg}")
+                                if self._extract_raw_delivery_payload(o_data) is not None or o_stat in ("delivered", "completed", "fulfilled", "done"):
+                                    return o_data
+                                buy_data = o_data
+                                break
+                except Exception as pe:
+                    if "Provider error:" in str(pe):
+                        raise pe
+                    continue
+            if not got_response and not working_ep:
+                # None of the poll endpoints exist on this provider; stop polling early
+                break
+
+        return buy_data
+
     def _parse_delivery_data(
         self,
         buy_data: Dict[str, Any],
@@ -795,28 +960,8 @@ class BaseProviderAdapter:
         if not isinstance(buy_data, dict):
             return normalize_delivered_items(buy_data, expected_quantity=expected_quantity) or [str(buy_data)]
             
-        deliv = buy_data.get('delivery')
         order = buy_data.get('order')
-        
-        raw_creds = None
-        if isinstance(deliv, dict) and deliv.get('items'):
-            raw_creds = deliv['items']
-        elif isinstance(deliv, list) and len(deliv) > 0:
-            raw_creds = deliv
-        elif isinstance(order, dict) and order.get('items'):
-            raw_creds = order['items']
-        elif isinstance(order, list) and len(order) > 0:
-            raw_creds = order
-        elif buy_data.get('delivered'):
-            raw_creds = buy_data.get('delivered')
-        else:
-            raw_creds = (
-                buy_data.get('deliveredKeys') if buy_data.get('deliveredKeys') is not None
-                else (buy_data.get('deliveredKey') if buy_data.get('deliveredKey') is not None
-                else (buy_data.get('credentials') if buy_data.get('credentials') is not None
-                else (buy_data.get('data') if buy_data.get('data') is not None
-                else buy_data.get('items'))))
-            )
+        raw_creds = self._extract_raw_delivery_payload(buy_data)
 
         if raw_creds is not None and not (isinstance(raw_creds, list) and len(raw_creds) == 0):
             if isinstance(raw_creds, dict):
@@ -824,7 +969,7 @@ class BaseProviderAdapter:
                 inner_val = (
                     raw_creds.get('items') or raw_creds.get('delivered') or raw_creds.get('credentials')
                     or raw_creds.get('account_data') or raw_creds.get('code') or raw_creds.get('key')
-                    or raw_creds.get('data')
+                    or raw_creds.get('keys') or raw_creds.get('codes') or raw_creds.get('data')
                 )
                 normalized = normalize_delivered_items(
                     inner_val if inner_val is not None else raw_creds,
@@ -834,17 +979,46 @@ class BaseProviderAdapter:
                 normalized = normalize_delivered_items(raw_creds, expected_quantity=expected_quantity)
             if normalized:
                 return normalized
-        if isinstance(buy_data.get('activation'), dict) or buy_data.get('status') in ['paid', 'pending_invite', 'pending', 'processing']:
+
+        status_l = self._extract_order_status_from_payload(buy_data)
+        ord_id = self._extract_order_id_from_payload(buy_data) or ext_order_id
+
+        # Determine accepted quantity for status-only / async-processing orders so a 3-unit order
+        # is NEVER miscounted as 1/3 partial delivery ("Out of Stock: 2 unavailable")!
+        accepted_qty = 1
+        raw_qty = (
+            buy_data.get('quantity') or buy_data.get('qty')
+            or (order.get('quantity') if isinstance(order, dict) else None)
+            or (buy_data.get('data').get('quantity') if isinstance(buy_data.get('data'), dict) else None)
+            or expected_quantity
+            or 1
+        )
+        try:
+            accepted_qty = max(1, int(raw_qty))
+            if expected_quantity is not None:
+                accepted_qty = min(accepted_qty, max(1, int(expected_quantity)))
+        except (TypeError, ValueError):
+            accepted_qty = max(1, int(expected_quantity or 1))
+
+        if isinstance(buy_data.get('activation'), dict) or status_l in ['paid', 'pending_invite', 'pending', 'processing', 'queued', 'in_progress']:
             act = buy_data.get('activation') if isinstance(buy_data.get('activation'), dict) else {}
             emails = act.get('emails') or ([act['email']] if act.get('email') else [])
             eta = act.get('eta', 'ASAP')
-            ord_id = buy_data.get('order_ref') or buy_data.get('orderId') or buy_data.get('order_id') or (order.get('id') if isinstance(order, dict) else None) or buy_data.get('id') or ext_order_id
-            status_str = str(buy_data.get('status') or 'paid').upper()
+            status_str = (status_l or 'paid').upper()
             if emails:
                 return [f"✅ Activation Order #{ord_id} ({status_str}) — Email: {em} | ETA: {eta}" for em in emails]
+            if accepted_qty > 1:
+                return [
+                    f"✅ Activation Order #{ord_id} ({status_str}) — Item {i}/{accepted_qty} | ETA: {eta}"
+                    for i in range(1, accepted_qty + 1)
+                ]
             return [f"✅ Activation Order #{ord_id} ({status_str}) | ETA: {eta}"]
-        elif buy_data.get('success') or buy_data.get('ok') or buy_data.get('status') in ['completed', 'delivered']:
-            ord_id = buy_data.get('order_ref') or buy_data.get('orderId') or buy_data.get('order_id') or (order.get('id') if isinstance(order, dict) else None) or buy_data.get('id') or ext_order_id
+        elif buy_data.get('success') or buy_data.get('ok') or status_l in ['completed', 'delivered', 'fulfilled', 'done']:
+            if accepted_qty > 1:
+                return [
+                    f"Order #{ord_id} Completed Successfully — Item {i}/{accepted_qty}"
+                    for i in range(1, accepted_qty + 1)
+                ]
             return [f"Order #{ord_id} Completed Successfully"]
             
         raise Exception("Provider returned empty delivery data")
@@ -1199,26 +1373,8 @@ class PandoraProviderAdapter(BaseProviderAdapter):
                     fail_msg = buy_data.get("failure_message") or buy_data.get("failure_code") or "Order failed at provider"
                     raise Exception(f"Provider error: {fail_msg}")
 
-                # Handle pending/processing
-                if buy_data.get("status") in ["processing", "pending"]:
-                    ord_id = buy_data.get("id") or buy_data.get("order_id")
-                    if ord_id:
-                        for _ in range(6):
-                            await asyncio.sleep(2)
-                            try:
-                                async with s.get(f"{self.base_url}/api/v1/orders/{ord_id}", headers=headers, timeout=aiohttp.ClientTimeout(total=10, connect=5)) as o_resp:
-                                    if o_resp.status == 200:
-                                        o_data = await o_resp.json()
-                                        if isinstance(o_data, dict):
-                                            if o_data.get("status") == "failed":
-                                                fail_msg = o_data.get("failure_message") or o_data.get("failure_code") or "Order failed at provider"
-                                                raise Exception(f"Provider error: {fail_msg}")
-                                            if (o_data.get("delivery") and o_data["delivery"].get("items")) or o_data.get("status") == "delivered":
-                                                buy_data = o_data
-                                                break
-                            except Exception as pe:
-                                if "Provider error:" in str(pe):
-                                    raise pe
+                # Handle pending/processing (poll up to 10x2s for actual keys/delivery)
+                buy_data = await self._poll_processing_order(s, ep, headers, buy_data, max_attempts=10, poll_interval=2.0)
 
                 return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
 
@@ -1473,6 +1629,7 @@ class ProdSellerProviderAdapter(BaseProviderAdapter):
                     async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp:
                         if resp.status in [200, 201]:
                             buy_data = await resp.json(content_type=None)
+                            buy_data = await self._poll_processing_order(s, ep, headers, buy_data)
                             return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                         else:
                             last_err = await self._parse_error_response(resp)
@@ -1939,6 +2096,7 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                     async with s.post(ep, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp:
                         if resp.status in [200, 201]:
                             buy_data = await resp.json(content_type=None)
+                            buy_data = await self._poll_processing_order(s, ep, headers, buy_data)
                             return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                         elif resp.status == 422:
                             custom_pid_k = (self.field_mapping.get("buy_pid_field") or "product_id").strip()
@@ -1951,6 +2109,7 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                             async with s.post(ep, headers=headers, json=minimal_payload, timeout=aiohttp.ClientTimeout(total=50, connect=10)) as resp2:
                                 if resp2.status in [200, 201]:
                                     buy_data = await resp2.json(content_type=None)
+                                    buy_data = await self._poll_processing_order(s, ep, headers, buy_data)
                                     return self._parse_delivery_data(buy_data, order_ref, expected_quantity=int(quantity))
                                 last_err = await self._parse_error_response(resp2)
                                 logger.warning(f"VenteBot {ep} 422 fallback returned status {resp2.status}: {last_err}")
@@ -1976,6 +2135,7 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                     if (
                         "Out of stock" in str(ep_err)
                         or "Provider balance insufficient" in str(ep_err)
+                        or "Provider error:" in str(ep_err)
                         or "email" in str(ep_err).lower()
                         or is_provider_rate_limit_error(ep_err)
                     ):

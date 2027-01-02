@@ -1248,10 +1248,19 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
                     
         # Send partial delivery warning and refund notification
         if refund_amount > 0:
-            await message.answer(
-                get_text('checkout_partial_delivery_refund', lang, actual=actual_qty, qty=qty, diff=(qty - actual_qty), refund=refund_amount),
-                parse_mode="Markdown"
-            )
+            if skip_balance_check:
+                await message.answer(
+                    get_text('checkout_partial_delivery_refund', lang, actual=actual_qty, qty=qty, diff=(qty - actual_qty), refund=refund_amount),
+                    parse_mode="Markdown"
+                )
+            else:
+                diff_qty = qty - actual_qty
+                part_msg = {
+                    "ar": f"⚠️ *تسليم جزئي*\n\n🛒 تم تسليم `{actual_qty}` من أصل `{qty}` قطع فقط (تم خصم ثمن `{actual_qty}` فقط، ولم يتم خصم ثمن `{diff_qty}` المتبقية).",
+                    "ru": f"⚠️ *Частичная доставка*\n\n🛒 Доставлено `{actual_qty}` из `{qty}` шт. (списана оплата только за `{actual_qty}`, за оставшиеся `{diff_qty}` средства не списывались).",
+                    "en": f"⚠️ *Partial Delivery*\n\n🛒 Delivered `{actual_qty}` of `{qty}` items (you were charged only for `{actual_qty}`; the remaining `{diff_qty}` items were not charged)."
+                }
+                await message.answer(part_msg.get(lang, part_msg["en"]), parse_mode="Markdown")
             
     except Exception as deliv_err:
         logger.error(f"Error during product delivery to chat for user {user_id}: {deliv_err}")
