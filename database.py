@@ -401,6 +401,11 @@ async def db_init():
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_rlq_status_next ON rate_limit_queue(status, next_retry_at);"
         )
+        # Safe migration: add queue_type ('rate_limit' vs 'provider_balance') to rate_limit_queue
+        async with db.execute("PRAGMA table_info(rate_limit_queue);") as rlq_cur:
+            rlq_cols = [row[1] for row in await rlq_cur.fetchall()]
+            if "queue_type" not in rlq_cols:
+                await db.execute("ALTER TABLE rate_limit_queue ADD COLUMN queue_type TEXT DEFAULT 'rate_limit';")
         
         # Seed settings if they don't exist
         default_settings = {
@@ -4946,7 +4951,7 @@ async def _refund_rate_limit_queued_order(queue_id: int, reason: str) -> Optiona
             upd = await db.execute(
                 """UPDATE rate_limit_queue
                    SET status = 'refunded', last_error = ?, updated_at = CURRENT_TIMESTAMP
-                   WHERE id = ? AND status IN ('pending', 'processing');""",
+                   WHERE id = ? AND status IN ('pending', 'processing', 'awaiting_deposit');""",
                 (str(reason or "")[:300], queue_id),
             )
             if upd.rowcount != 1:
@@ -5180,11 +5185,12 @@ async def process_due_rate_limit_queue(bot) -> Dict[str, int]:
     summary = {"completed": 0, "rescheduled": 0, "refunded": 0}
     now_ts = _time.time()
 
-    # 1. Crash recovery: reset stuck `processing` rows older than 3 minutes back to `pending`
+    # 1. Crash recovery: reset stuck `processing` rows older than 3 minutes back to their waiting status
     async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
         await db.execute(
             """UPDATE rate_limit_queue
-               SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+               SET status = CASE WHEN COALESCE(queue_type, 'rate_limit') = 'provider_balance' THEN 'awaiting_deposit' ELSE 'pending' END,
+                   updated_at = CURRENT_TIMESTAMP
                WHERE status = 'processing' AND datetime(updated_at) <= datetime('now', '-3 minutes');"""
         )
         await db.commit()
@@ -5343,6 +5349,326 @@ async def start_rate_limit_retry_loop(bot):
         except Exception as e:
             rlq_logger.error(f"Error in rate_limit_queue loop: {e}")
         await asyncio.sleep(15)
+
+
+# ---------------------------------------------------------------------------
+# Provider Insufficient-Balance Queue (Admin 1-Click "Deposit Completed" -> Fulfill)
+# ---------------------------------------------------------------------------
+
+async def create_provider_balance_queued_order(
+    user_id: int,
+    product_id: int,
+    quantity: int,
+    price_paid: float,
+    *,
+    provider_id: Optional[int] = None,
+    deduct_balance: bool = True,
+    customer_email: Optional[str] = None,
+    client_order_id: Optional[str] = None,
+    lang: str = "en",
+    last_error: str = "",
+) -> Dict[str, Any]:
+    """
+    Atomically holds buyer funds (when deduct_balance=True) and stores an order in
+    `status = 'awaiting_deposit'` (`queue_type = 'provider_balance'`) until an Admin
+    tops up the upstream provider and clicks 'Deposit Completed / تم الإيداع'.
+    """
+    import time as _time
+
+    qty = max(1, int(quantity))
+    hold_amt = round(max(0.0, float(price_paid or 0.0)), 2)
+    now_ts = _time.time()
+    expires_at = now_ts + (86400 * 30)  # waits for admin action (Execute or Refund)
+
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            async with db.execute("SELECT balance FROM users WHERE user_id = ?;", (user_id,)) as u_cur:
+                u_row = await u_cur.fetchone()
+                if not u_row:
+                    raise Exception("User not found")
+                cur_bal = round(float(u_row["balance"] or 0.0), 2)
+
+            if deduct_balance and hold_amt > 0:
+                if cur_bal < hold_amt:
+                    raise Exception("Insufficient balance")
+                await db.execute(
+                    "UPDATE users SET balance = balance - ? WHERE user_id = ?;",
+                    (hold_amt, user_id),
+                )
+
+            async with db.execute(
+                "SELECT name_en, name_ar, provider_id, last_provider_cost, price FROM products WHERE id = ?;",
+                (product_id,),
+            ) as p_cur:
+                p_row = await p_cur.fetchone()
+                prod_label = (p_row["name_en"] or p_row["name_ar"]) if p_row else f"Product #{product_id}"
+                eff_prov_id = provider_id if provider_id is not None else (p_row["provider_id"] if p_row else None)
+                unit_cost = float((p_row["last_provider_cost"] or 0.0) if p_row else 0.0)
+                est_provider_cost = round(unit_cost * qty, 2) if unit_cost > 0 else 0.0
+
+            prov_name = f"Provider #{eff_prov_id}" if eff_prov_id is not None else "External Provider"
+            prov_url = ""
+            if eff_prov_id is not None:
+                async with db.execute("SELECT base_url, store_name FROM providers WHERE id = ?;", (eff_prov_id,)) as pv_cur:
+                    pv_row = await pv_cur.fetchone()
+                    if pv_row:
+                        prov_url = str(pv_row["base_url"] or "").strip()
+                        prov_name = str(pv_row["store_name"] or "").strip() or _extract_domain_label(prov_url) or prov_name
+
+            cur = await db.execute(
+                """INSERT INTO rate_limit_queue (
+                       user_id, product_id, provider_id, quantity, price_paid,
+                       customer_email, client_order_id, lang, source_channel,
+                       status, queue_type, retry_count, max_retries, cooldown_seconds,
+                       last_error, next_retry_at, expires_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'telegram', 'awaiting_deposit', 'provider_balance', 0, 20, 0, ?, 0, ?);""",
+                (
+                    user_id, product_id, eff_prov_id, qty, hold_amt,
+                    str(customer_email) if customer_email else None,
+                    str(client_order_id) if client_order_id else None,
+                    lang or "en",
+                    str(last_error or "")[:300],
+                    expires_at,
+                ),
+            )
+            qid = int(cur.lastrowid)
+
+            if hold_amt > 0:
+                desc_lbl = f"{prod_label} (x{qty})" if qty > 1 else prod_label
+                await _insert_wallet_tx(
+                    db, user_id, "rate_limit_hold", -hold_amt,
+                    description=desc_lbl, ref_id=f"RLQ#{qid}",
+                )
+
+            pending_cnt = 1
+            if eff_prov_id is not None:
+                async with db.execute(
+                    "SELECT COUNT(*) FROM rate_limit_queue WHERE provider_id = ? AND status = 'awaiting_deposit';",
+                    (eff_prov_id,),
+                ) as cnt_cur:
+                    cnt_row = await cnt_cur.fetchone()
+                    pending_cnt = int(cnt_row[0] or 1) if cnt_row else 1
+
+            await db.commit()
+            return {
+                "id": qid,
+                "price_paid": hold_amt,
+                "provider_id": eff_prov_id,
+                "provider_name": prov_name,
+                "provider_url": prov_url,
+                "est_provider_cost": est_provider_cost,
+                "pending_for_provider_count": pending_cnt,
+            }
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def fulfill_provider_balance_order(bot, queue_id: int) -> Dict[str, Any]:
+    """
+    Triggered when an Admin clicks 'Deposit Completed / تم الإيداع' on a waiting order.
+    Atomically claims the `awaiting_deposit` order, purchases from the provider, and
+    delivers directly to the customer.
+    """
+    import time as _time
+    from providers_engine import (
+        is_provider_insufficient_balance_error,
+        is_provider_rate_limit_error,
+        parse_rate_limit_cooldown_seconds,
+    )
+
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT * FROM rate_limit_queue WHERE id = ?;", (queue_id,)) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return {"ok": False, "outcome": "not_found", "queue_id": queue_id}
+        row_d = dict(row)
+        if row_d["status"] != "awaiting_deposit":
+            return {"ok": False, "outcome": f"already_{row_d['status']}", "queue_id": queue_id, "status": row_d["status"]}
+
+        upd = await db.execute(
+            "UPDATE rate_limit_queue SET status = 'processing', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'awaiting_deposit';",
+            (queue_id,),
+        )
+        await db.commit()
+        if upd.rowcount != 1:
+            return {"ok": False, "outcome": "already_processing", "queue_id": queue_id}
+
+    retry_idx = int(row_d.get("retry_count") or 0)
+    qty = max(1, int(row_d.get("quantity") or 1))
+    paid_total = round(float(row_d.get("price_paid") or 0.0), 2)
+    idem_ref = f"PBQ_{queue_id}_r{retry_idx}"
+
+    try:
+        stock_data_list, _, purchase_time, actual_qty = await buy_product(
+            user_id=int(row_d["user_id"]),
+            product_id=int(row_d["product_id"]),
+            quantity=qty,
+            skip_balance_check=True,
+            allow_partial=True,
+            client_order_id=idem_ref,
+            customer_email=row_d.get("customer_email"),
+        )
+        if not stock_data_list or actual_qty <= 0:
+            raise Exception("Out of stock")
+
+        partial_refund = 0.0
+        if actual_qty < qty and paid_total > 0:
+            partial_refund = round((paid_total / qty) * (qty - actual_qty), 2)
+
+        async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+            await db.execute(
+                "UPDATE rate_limit_queue SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+                (queue_id,),
+            )
+            await db.execute(
+                "DELETE FROM wallet_transactions WHERE user_id = ? AND tx_type = 'rate_limit_hold' AND ref_id = ?;",
+                (int(row_d["user_id"]), f"RLQ#{queue_id}"),
+            )
+            if partial_refund > 0:
+                await db.execute(
+                    "UPDATE users SET balance = balance + ? WHERE user_id = ?;",
+                    (partial_refund, int(row_d["user_id"])),
+                )
+                await _insert_wallet_tx(
+                    db, int(row_d["user_id"]), "rate_limit_refund", partial_refund,
+                    description=f"Partial refund (#Q-{queue_id})", ref_id=f"RLQ#{queue_id}",
+                )
+            await db.commit()
+
+        product = await get_product(int(row_d["product_id"]))
+        await _deliver_fulfilled_rlq_order(
+            bot, row_d, product, stock_data_list, purchase_time, actual_qty, partial_refund=partial_refund
+        )
+        logger.info(f"PBQ #{queue_id} fulfilled by admin deposit click for user {row_d['user_id']} (qty={actual_qty}/{qty})")
+        return {
+            "ok": True,
+            "outcome": "completed",
+            "queue_id": queue_id,
+            "user_id": int(row_d["user_id"]),
+            "actual_qty": actual_qty,
+            "qty": qty,
+            "partial_refund": partial_refund,
+        }
+    except Exception as exc:
+        err_str = str(exc)
+        if is_provider_rate_limit_error(exc):
+            # Seamless handoff to 429 auto-retry queue!
+            cd_sec = parse_rate_limit_cooldown_seconds(exc, default_seconds=180)
+            now_ts = _time.time()
+            next_ts = now_ts + cd_sec
+            exp_ts = now_ts + max(3600, cd_sec * 3 + 300)
+            async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+                await db.execute(
+                    """UPDATE rate_limit_queue
+                       SET status = 'pending',
+                           queue_type = 'rate_limit',
+                           retry_count = retry_count + 1,
+                           cooldown_seconds = ?,
+                           next_retry_at = ?,
+                           expires_at = ?,
+                           last_error = ?,
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?;""",
+                    (cd_sec, next_ts, exp_ts, err_str[:300], queue_id),
+                )
+                await db.commit()
+            return {
+                "ok": False,
+                "outcome": "moved_to_rate_limit_queue",
+                "queue_id": queue_id,
+                "cooldown_seconds": cd_sec,
+                "error": err_str,
+            }
+
+        # Keep in awaiting_deposit so admin can top up / retry or explicitly click Refund
+        async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+            await db.execute(
+                """UPDATE rate_limit_queue
+                   SET status = 'awaiting_deposit',
+                       retry_count = retry_count + 1,
+                       last_error = ?,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?;""",
+                (err_str[:300], queue_id),
+            )
+            await db.commit()
+
+        outcome = "still_insufficient_balance" if is_provider_insufficient_balance_error(exc) else "error"
+        return {"ok": False, "outcome": outcome, "queue_id": queue_id, "error": err_str}
+
+
+async def fulfill_all_provider_balance_orders(bot, provider_id: int) -> Dict[str, Any]:
+    """Executes all `awaiting_deposit` orders for `provider_id` in FIFO order after Admin deposits funds."""
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        async with db.execute(
+            "SELECT id FROM rate_limit_queue WHERE provider_id = ? AND status = 'awaiting_deposit' ORDER BY id ASC;",
+            (provider_id,),
+        ) as cur:
+            qids = [int(r[0]) for r in await cur.fetchall()]
+
+    summary = {
+        "total": len(qids),
+        "completed": 0,
+        "moved_to_rate_limit": 0,
+        "still_insufficient": 0,
+        "errors": 0,
+        "last_error": "",
+    }
+    for idx, qid in enumerate(qids):
+        res = await fulfill_provider_balance_order(bot, qid)
+        out = res.get("outcome")
+        if res.get("ok"):
+            summary["completed"] += 1
+        elif out == "still_insufficient_balance":
+            summary["still_insufficient"] += 1
+            summary["last_error"] = str(res.get("error") or "")
+            break  # Stop remaining orders for this provider until admin deposits more
+        elif out == "moved_to_rate_limit_queue":
+            summary["moved_to_rate_limit"] += 1
+            summary["last_error"] = str(res.get("error") or "")
+            # Move remaining waiting orders for this provider into the 429 queue with the same cooldown
+            cd_sec = int(res.get("cooldown_seconds") or 180)
+            import time as _time
+            now_ts = _time.time()
+            next_ts = now_ts + cd_sec
+            exp_ts = now_ts + max(3600, cd_sec * 3 + 300)
+            rem_ids = qids[idx + 1:]
+            if rem_ids:
+                async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+                    placeholders = ",".join("?" for _ in rem_ids)
+                    await db.execute(
+                        f"""UPDATE rate_limit_queue
+                            SET status = 'pending', queue_type = 'rate_limit',
+                                cooldown_seconds = ?, next_retry_at = ?, expires_at = ?,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE id IN ({placeholders}) AND status = 'awaiting_deposit';""",
+                        (cd_sec, next_ts, exp_ts, *rem_ids),
+                    )
+                    await db.commit()
+                summary["moved_to_rate_limit"] += len(rem_ids)
+            break
+        else:
+            summary["errors"] += 1
+            summary["last_error"] = str(res.get("error") or "")
+
+        if idx < len(qids) - 1:
+            await asyncio.sleep(1.5)
+
+    return summary
+
+
+async def admin_refund_provider_balance_order(bot, queue_id: int, reason: str = "Refunded by admin") -> Optional[Dict[str, Any]]:
+    """Admin-triggered atomic refund for an `awaiting_deposit` order, notifying the buyer cleanly."""
+    refunded_row = await _refund_rate_limit_queued_order(queue_id, reason)
+    if not refunded_row:
+        return None
+    await _notify_refunded_rlq_order(bot, refunded_row, reason)
+    return refunded_row
 
 
 

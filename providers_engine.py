@@ -83,6 +83,29 @@ def is_provider_rate_limit_error(err: Any) -> bool:
     return False
 
 
+def is_provider_insufficient_balance_error(err: Any) -> bool:
+    """
+    Returns True strictly when the upstream PROVIDER reports insufficient merchant/reseller balance.
+    Never triggers on the buyer's own local wallet check (`Insufficient balance`).
+    """
+    msg = str(err or "").strip().lower()
+    if not msg or msg == "insufficient balance":
+        return False
+    if "provider balance insufficient" in msg:
+        return True
+    if any(k in msg for k in (
+        "solde insuffisant",
+        "insufficient funds",
+        "not enough balance",
+        "low balance",
+        "insufficient wallet",
+        "insufficient_balance",
+        "balance is not enough",
+    )):
+        return True
+    return False
+
+
 def parse_rate_limit_cooldown_seconds(err: Any, default_seconds: int = 180) -> int:
     """
     Extracts the provider's expected cooldown duration (in seconds) from multilingual
@@ -1565,10 +1588,13 @@ class ShopDigitalProviderAdapter(BaseProviderAdapter):
                     else:
                         last_err = await self._parse_error_response(resp)
                         if not collected_items:
+                            err_l = str(last_err).lower()
                             if resp.status == 429:
                                 ra_hdr = resp.headers.get("Retry-After")
                                 ra_note = f", retry after {ra_hdr}s" if (ra_hdr and str(ra_hdr).strip().isdigit()) else ""
                                 raise Exception(f"Provider rate limit (429{ra_note}): {last_err}")
+                            if resp.status == 402 or "balance" in err_l or "solde" in err_l or "insufficient funds" in err_l:
+                                raise Exception(f"Provider balance insufficient: {last_err}")
                             raise Exception(f"Provider error ({resp.status}): {last_err}")
                         break
             if not collected_items:

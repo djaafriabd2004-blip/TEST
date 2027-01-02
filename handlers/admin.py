@@ -3805,6 +3805,152 @@ async def cb_bc_confirm_send(callback: CallbackQuery, bot: Bot, lang='en'):
         )
     )
 
+# --- Admin Provider Insufficient-Balance 1-Click Fulfillment Handlers ---
+@router.callback_query(F.data.startswith("admin_fulfill_pbq_"))
+async def cb_admin_fulfill_pbq(callback: CallbackQuery, bot: Bot, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    try:
+        qid = int(callback.data.replace("admin_fulfill_pbq_", ""))
+    except ValueError:
+        await callback.answer("❌ Invalid order ID", show_alert=True)
+        return
+
+    await callback.answer("⏳ جاري سحب الطلب وتنفيذه للعميل..." if lang == "ar" else "⏳ Executing order from provider...")
+    from database import fulfill_provider_balance_order
+    import html as _html
+
+    res = await fulfill_provider_balance_order(bot, qid)
+    outcome = res.get("outcome", "")
+
+    if res.get("ok"):
+        actual_qty = res.get("actual_qty", 1)
+        req_qty = res.get("qty", 1)
+        p_ref = float(res.get("partial_refund") or 0.0)
+        partial_note = f"\n↩️ استرداد جزئي للكمية المتبقية: <code>${p_ref:.2f} USD</code>" if p_ref > 0 else ""
+        done_txt = (
+            f"✅ <b>تم تنفيذ الطلب (#Q-{qid}) وتسليمه للعميل بنجاح!</b>\n"
+            f"👤 العميل: <code>{res.get('user_id')}</code>\n"
+            f"📦 الكمية المسلّمة: <code>{actual_qty}/{req_qty}</code>{partial_note}"
+        )
+        try:
+            await callback.message.edit_text(done_txt, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(done_txt, parse_mode="HTML")
+    elif outcome == "still_insufficient_balance":
+        err_clean = _html.escape(str(res.get("error") or "")[:200])
+        await callback.message.answer(
+            f"❌ <b>ما زال الرصيد غير كافٍ لدى المزوّد للطلب #Q-{qid}!</b>\n"
+            f"📝 التفاصيل: <code>{err_clean}</code>\n\n"
+            f"اشحن رصيدك لدى المزوّد ثم اضغط زر <b>«✅ تم الإيداع»</b> في الرسالة أعلاه مجدداً.",
+            parse_mode="HTML",
+        )
+    elif outcome == "moved_to_rate_limit_queue":
+        cd_min = max(1, int(round(float(res.get("cooldown_seconds") or 180) / 60.0)))
+        rl_txt = (
+            f"⏳ <b>تم تحويل الطلب (#Q-{qid}) للطابور التلقائي (429)!</b>\n"
+            f"المزوّد حالياً تحت حد الطلبات المؤقت؛ سيقوم البوت بإعادة السحب والتسليم للعميل تلقائياً خلال <code>~{cd_min} دقيقة</code>."
+        )
+        try:
+            await callback.message.edit_text(rl_txt, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(rl_txt, parse_mode="HTML")
+    elif outcome.startswith("already_"):
+        st = outcome.replace("already_", "")
+        info_txt = f"ℹ️ <b>الطلب (#Q-{qid}) تم التعامل معه مسبقاً</b> (الحالة: <code>{_html.escape(st)}</code>)."
+        try:
+            await callback.message.edit_text(info_txt, parse_mode="HTML")
+        except Exception:
+            await callback.message.answer(info_txt, parse_mode="HTML")
+    elif outcome == "not_found":
+        await callback.message.answer(f"❌ لم يتم العثور على الطلب #Q-{qid}.")
+    else:
+        err_clean = _html.escape(str(res.get("error") or "Unknown error")[:220])
+        await callback.message.answer(
+            f"⚠️ <b>تعذر تنفيذ الطلب (#Q-{qid}) حالياً:</b>\n"
+            f"<code>{err_clean}</code>\n\n"
+            f"يمكنك إعادة الضغط على <b>«✅ تم الإيداع»</b> للمحاولة مجدداً، أو الضغط على <b>«↩️ إلغاء وإرجاع الرصيد»</b>.",
+            parse_mode="HTML",
+        )
+
+
+@router.callback_query(F.data.startswith("admin_fulfill_prov_pbq_"))
+async def cb_admin_fulfill_prov_pbq(callback: CallbackQuery, bot: Bot, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    try:
+        provider_id = int(callback.data.replace("admin_fulfill_prov_pbq_", ""))
+    except ValueError:
+        await callback.answer("❌ Invalid provider ID", show_alert=True)
+        return
+
+    await callback.answer("⚡ جاري تنفيذ جميع طلبات هذا المزوّد..." if lang == "ar" else "⚡ Fulfilling all waiting orders for provider...")
+    from database import fulfill_all_provider_balance_orders
+    import html as _html
+
+    summary = await fulfill_all_provider_balance_orders(bot, provider_id)
+    total = summary.get("total", 0)
+    if total == 0:
+        await callback.message.answer(f"ℹ️ لا توجد طلبات معلّقة بانتظار الإيداع للمزوّد <code>#{provider_id}</code>.", parse_mode="HTML")
+        return
+
+    lines = [
+        f"⚡ <b>نتيجة تنفيذ طلبات المزوّد (#{provider_id})</b>",
+        f"──────────────────",
+        f"📋 الإجمالي: <code>{total}</code>",
+        f"✅ تم التنفيذ والتسليم: <code>{summary.get('completed', 0)}</code>",
+    ]
+    if summary.get("moved_to_rate_limit", 0) > 0:
+        lines.append(f"⏳ حُوّل لطابور 429 التلقائي: <code>{summary['moved_to_rate_limit']}</code>")
+    if summary.get("still_insufficient", 0) > 0:
+        lines.append("⚠️ توقف التنفيذ لأن رصيد المزوّد نفد مجدداً — اشحن المزيد واضغط الزر ثانية.")
+    if summary.get("errors", 0) > 0:
+        lines.append(f"❌ أخطاء أخرى: <code>{summary['errors']}</code>")
+    if summary.get("last_error"):
+        lines.append(f"📝 آخر رسالة: <code>{_html.escape(str(summary['last_error'])[:200])}</code>")
+
+    res_txt = "\n".join(lines)
+    if summary.get("completed", 0) == total:
+        try:
+            await callback.message.edit_text(res_txt, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    await callback.message.answer(res_txt, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("admin_refund_pbq_"))
+async def cb_admin_refund_pbq(callback: CallbackQuery, bot: Bot, lang='en'):
+    if not is_user_admin(callback.from_user.id):
+        await callback.answer("❌ Unauthorized", show_alert=True)
+        return
+    try:
+        qid = int(callback.data.replace("admin_refund_pbq_", ""))
+    except ValueError:
+        await callback.answer("❌ Invalid order ID", show_alert=True)
+        return
+
+    from database import admin_refund_provider_balance_order
+    refunded_row = await admin_refund_provider_balance_order(bot, qid, reason="Refunded by admin")
+    if not refunded_row:
+        await callback.answer("ℹ️ تم تنفيذ أو استرداد هذا الطلب مسبقاً.", show_alert=True)
+        return
+
+    amt = float(refunded_row.get("price_paid") or 0.0)
+    done_txt = (
+        f"↩️ <b>تم إلغاء الطلب (#Q-{qid}) وإرجاع الرصيد للعميل</b>\n"
+        f"👤 العميل: <code>{refunded_row.get('user_id')}</code>\n"
+        f"💰 المبلغ المُسترد: <code>${amt:.2f} USD</code>"
+    )
+    try:
+        await callback.message.edit_text(done_txt, parse_mode="HTML")
+    except Exception:
+        await callback.message.answer(done_txt, parse_mode="HTML")
+    await callback.answer("✅ تم الاسترداد للعميل")
+
+
 # --- Admin Payment Approval Handlers ---
 @router.callback_query(F.data.startswith("admin_pay_approve_"))
 async def cb_admin_pay_approve(callback: CallbackQuery, bot: Bot):
