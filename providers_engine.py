@@ -35,6 +35,91 @@ def parse_customer_emails(customer_email: Optional[Any]) -> List[str]:
     return [e.strip() for e in raw_items if e and e.strip()]
 
 
+_RATE_LIMIT_EXCLUDE_MARKERS = (
+    "insufficient balance",
+    "provider balance insufficient",
+    "out of stock",
+    "product depleted",
+    "price_changed:",
+    "product not found",
+    "invalid api key",
+    "unauthorized",
+    "requires email",
+    "email required",
+    "email requis",
+)
+
+_RATE_LIMIT_INCLUDE_MARKERS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "trop de requêtes",
+    "trop de requetes",
+    "quota exceeded",
+    "requests limit",
+    "slow down",
+    "retry after",
+    "réessayez dans",
+    "reessayez dans",
+    "слишком много запросов",
+    "تجاوز الحد",
+)
+
+
+def is_provider_rate_limit_error(err: Any) -> bool:
+    """
+    Returns True strictly when a provider error is caused by rate-limiting (HTTP 429 / Too Many Requests).
+    Never triggers on out-of-stock, balance, auth, email, or price-change errors.
+    """
+    msg = str(err or "").strip().lower()
+    if not msg:
+        return False
+    if any(ex in msg for ex in _RATE_LIMIT_EXCLUDE_MARKERS):
+        return False
+    if any(inc in msg for inc in _RATE_LIMIT_INCLUDE_MARKERS):
+        return True
+    return False
+
+
+def parse_rate_limit_cooldown_seconds(err: Any, default_seconds: int = 180) -> int:
+    """
+    Extracts the provider's expected cooldown duration (in seconds) from multilingual
+    429 / Retry-After error text (EN/FR/RU/AR), e.g.:
+      - 'Provider error (429): Trop de requêtes, réessayez dans 15 minutes' -> 905s
+      - 'rate limit exceeded (retry after 45s)' -> 50s
+      - 'try again in 2 hours' -> 3600s (clamped to 1 hour max)
+    Returns clamped seconds in [30, 3600] with a +5s safety buffer.
+    """
+    msg = str(err or "").strip().lower()
+    if not msg:
+        return max(30, min(3600, int(default_seconds)))
+
+    patterns = [
+        # Hours (EN / FR / RU / AR)
+        (r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|heures?|час(?:а|ов)?|ساع(?:ة|ات))", 3600.0),
+        # Minutes (EN / FR / RU / AR)
+        (r"(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min\b|мин(?:ут[аы]?)?|دقيق(?:ة|تين)|دقائق)", 60.0),
+        # Seconds (EN / FR / RU / AR)
+        (r"(?:retry\s*after|dans|in|after|wait|через|بعد)\s*(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|secondes?|сек(?:унд[аы]?)?|ثاني(?:ة|تين)|ثوان(?:ي)?|s\b)", 1.0),
+        (r"(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|secondes?|сек(?:унд[аы]?)?|ثاني(?:ة|تين)|ثوان(?:ي)?)", 1.0),
+        # Bare `retry after 45`
+        (r"retry[-_\s]*after\s*[:=]?\s*(\d+(?:\.\d+)?)\b", 1.0),
+    ]
+    for pat, mult in patterns:
+        m = re.search(pat, msg, flags=re.IGNORECASE)
+        if m:
+            try:
+                raw_sec = float(m.group(1)) * mult
+                if raw_sec > 0:
+                    return max(30, min(3600, int(round(raw_sec)) + 5))
+            except (TypeError, ValueError):
+                continue
+
+    return max(30, min(3600, int(default_seconds)))
+
+
 def normalize_delivered_items(raw_items: Any, expected_quantity: Optional[int] = None) -> List[str]:
     """
     Normalizes provider delivery data (str or list) so multi-line / multi-part items
@@ -536,7 +621,11 @@ class BaseProviderAdapter:
                                 last_err = await self._parse_error_response(resp)
                                 logger.warning(f"Provider {ep} returned status {resp.status}: {last_err}")
                                 err_l = str(last_err).lower()
-                                if resp.status == 402 or "balance" in err_l:
+                                if resp.status == 429:
+                                    ra_hdr = resp.headers.get("Retry-After")
+                                    ra_note = f", retry after {ra_hdr}s" if (ra_hdr and str(ra_hdr).strip().isdigit()) else ""
+                                    raise Exception(f"Provider rate limit (429{ra_note}): {last_err}")
+                                elif resp.status == 402 or "balance" in err_l:
                                     raise Exception(f"Provider balance insufficient: {last_err}")
                                 elif resp.status == 409 or "out of stock" in err_l or "stock" in err_l:
                                     raise Exception(f"Out of stock ({last_err})")
@@ -554,7 +643,12 @@ class BaseProviderAdapter:
                         logger.warning(f"Provider request connection error on {ep}: {conn_err}")
                         break
                     except Exception as ep_err:
-                        if "Out of stock" in str(ep_err) or "Provider balance insufficient" in str(ep_err) or "email" in str(ep_err).lower():
+                        if (
+                            "Out of stock" in str(ep_err)
+                            or "Provider balance insufficient" in str(ep_err)
+                            or "email" in str(ep_err).lower()
+                            or is_provider_rate_limit_error(ep_err)
+                        ):
                             raise ep_err
                         logger.warning(f"Provider request error on {ep}: {ep_err}")
                         last_err = str(ep_err)
@@ -1360,7 +1454,11 @@ class ProdSellerProviderAdapter(BaseProviderAdapter):
                         else:
                             last_err = await self._parse_error_response(resp)
                             err_l = str(last_err).lower()
-                            if resp.status == 402 or "balance" in err_l or "solde" in err_l:
+                            if resp.status == 429:
+                                ra_hdr = resp.headers.get("Retry-After")
+                                ra_note = f", retry after {ra_hdr}s" if (ra_hdr and str(ra_hdr).strip().isdigit()) else ""
+                                raise Exception(f"Provider error (429{ra_note}): {last_err}")
+                            elif resp.status == 402 or "balance" in err_l or "solde" in err_l:
                                 raise Exception(f"Provider balance insufficient: {last_err}")
                             elif resp.status == 409 or "out of stock" in err_l or "$slice" in err_l or "must be positive: 0" in err_l or "no items in stock" in err_l:
                                 raise Exception(f"Out of stock (Product depleted at provider)")
@@ -1467,7 +1565,11 @@ class ShopDigitalProviderAdapter(BaseProviderAdapter):
                     else:
                         last_err = await self._parse_error_response(resp)
                         if not collected_items:
-                            raise Exception(f"Provider error: {last_err}")
+                            if resp.status == 429:
+                                ra_hdr = resp.headers.get("Retry-After")
+                                ra_note = f", retry after {ra_hdr}s" if (ra_hdr and str(ra_hdr).strip().isdigit()) else ""
+                                raise Exception(f"Provider rate limit (429{ra_note}): {last_err}")
+                            raise Exception(f"Provider error ({resp.status}): {last_err}")
                         break
             if not collected_items:
                 raise Exception("Provider returned empty delivery data")
@@ -1831,7 +1933,11 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                             last_err = await self._parse_error_response(resp)
                             logger.warning(f"VenteBot order error on {ep}: HTTP {resp.status} - {last_err}")
                             err_l = str(last_err).lower()
-                            if resp.status == 402 or "balance" in err_l:
+                            if resp.status == 429:
+                                ra_hdr = resp.headers.get("Retry-After")
+                                ra_note = f", retry after {ra_hdr}s" if (ra_hdr and str(ra_hdr).strip().isdigit()) else ""
+                                raise Exception(f"Provider rate limit (429{ra_note}): {last_err}")
+                            elif resp.status == 402 or "balance" in err_l:
                                 raise Exception(f"Provider balance insufficient: {last_err}")
                             elif resp.status == 409 or "stock" in err_l or "insufficient" in err_l:
                                 raise Exception(f"Out of stock ({last_err})")
@@ -1841,7 +1947,12 @@ class VenteBotProviderAdapter(BaseProviderAdapter):
                                 break
                             continue
                 except Exception as ep_err:
-                    if "Out of stock" in str(ep_err) or "Provider balance insufficient" in str(ep_err) or "email" in str(ep_err).lower():
+                    if (
+                        "Out of stock" in str(ep_err)
+                        or "Provider balance insufficient" in str(ep_err)
+                        or "email" in str(ep_err).lower()
+                        or is_provider_rate_limit_error(ep_err)
+                    ):
                         raise ep_err
                     logger.warning(f"VenteBot purchase error on {ep}: {ep_err}")
                     last_err = str(ep_err)

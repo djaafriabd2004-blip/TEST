@@ -50,10 +50,11 @@ async def main():
     # Start background auto-verification loop
     asyncio.create_task(start_auto_verification_loop(bot))
     
-    # Start background reseller API pre-order verification loop
-    from database import start_api_preorder_auto_verification_loop, start_provider_sync_loop
+    # Start background reseller API pre-order verification loop, provider sync, and 429 auto-retry queue
+    from database import start_api_preorder_auto_verification_loop, start_provider_sync_loop, start_rate_limit_retry_loop
     asyncio.create_task(start_api_preorder_auto_verification_loop(bot))
     asyncio.create_task(start_provider_sync_loop(bot))
+    asyncio.create_task(start_rate_limit_retry_loop(bot))
     
     # Start background auto sales proof loop & 5-hour available catalog publisher
     from utils import start_auto_sales_proof_loop, start_auto_catalog_post_loop

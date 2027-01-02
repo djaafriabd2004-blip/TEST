@@ -2044,6 +2044,16 @@ def _format_ledger_event_html(ev: dict, s: dict, lang: str) -> str:
         icon = "↩️"
         amt_str = f"+${abs(amt):.2f}"
         label = f"{s['preorder_refund']}: {safe_title}" if safe_title else s["preorder_refund"]
+    elif kind == "rate_limit_hold":
+        icon = "⏳"
+        amt_str = f"-${abs(amt):.2f}"
+        hold_lbl = "طلب قيد التجهيز" if lang == "ar" else ("Заказ в обработке" if lang == "ru" else "Queued Order Hold")
+        label = f"{hold_lbl}: {safe_title}" if safe_title else hold_lbl
+    elif kind == "rate_limit_refund":
+        icon = "↩️"
+        amt_str = f"+${abs(amt):.2f}"
+        ref_lbl = "استرداد طلب تلقائي" if lang == "ar" else ("Авто-возврат заказа" if lang == "ru" else "Auto Order Refund")
+        label = f"{ref_lbl}: {safe_title}" if safe_title else ref_lbl
     elif kind == "referral_bonus":
         icon = "🎁"
         amt_str = f"+${abs(amt):.2f}"
@@ -2229,6 +2239,12 @@ async def build_user_history_txt(user_id: int, lang: str = "en") -> str:
                 sign_amt, desc = f"-${abs(amt):.2f}", f"{s['preorder_hold']}: {title}"
             elif kind == "preorder_refund":
                 sign_amt, desc = f"+${abs(amt):.2f}", f"{s['preorder_refund']}: {title}"
+            elif kind == "rate_limit_hold":
+                hold_lbl = "طلب قيد التجهيز" if lang == "ar" else ("Заказ в обработке" if lang == "ru" else "Queued Order Hold")
+                sign_amt, desc = f"-${abs(amt):.2f}", f"{hold_lbl}: {title}" if title else hold_lbl
+            elif kind == "rate_limit_refund":
+                ref_lbl = "استرداد طلب تلقائي" if lang == "ar" else ("Авто-возврат заказа" if lang == "ru" else "Auto Order Refund")
+                sign_amt, desc = f"+${abs(amt):.2f}", f"{ref_lbl}: {title}" if title else ref_lbl
             elif kind == "referral_bonus":
                 sign_amt, desc = f"+${abs(amt):.2f}", f"{s['referral_bonus']} ({title})" if title else s["referral_bonus"]
             elif kind == "admin_add":

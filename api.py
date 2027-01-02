@@ -504,6 +504,14 @@ async def buy_api(request):
         except Exception as alert_err:
             logger.debug(f"API provider error alert dispatch skipped: {alert_err}")
 
+        from providers_engine import is_provider_rate_limit_error, parse_rate_limit_cooldown_seconds
+        if is_provider_rate_limit_error(err_str):
+            retry_after = parse_rate_limit_cooldown_seconds(err_str)
+            return web.json_response(
+                {"ok": False, "error": err_str, "retry_after": retry_after},
+                status=429,
+                headers={"Retry-After": str(retry_after)},
+            )
         return web.json_response({"ok": False, "error": err_str}, status=400)
 
 def create_api_app(bot) -> web.Application:

@@ -820,6 +820,88 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
 
         is_user_bal_err = (err_msg.strip().lower() == "insufficient balance")
 
+        # Auto-Queue & Silent Retry on Provider Rate Limit (HTTP 429 / Too Many Requests)
+        # Never rejects the buyer with an error: holds balance and delivers automatically once cooldown ends.
+        from providers_engine import is_provider_rate_limit_error, parse_rate_limit_cooldown_seconds
+        if prod_provider_id is not None and not is_user_bal_err and is_provider_rate_limit_error(err_msg):
+            try:
+                from database import create_rate_limit_queued_order
+                import html as _html
+                cooldown_sec = parse_rate_limit_cooldown_seconds(err_msg, default_seconds=180)
+                eta_min = max(1, int(round(cooldown_sec / 60.0)))
+                queued = await create_rate_limit_queued_order(
+                    user_id=user_id,
+                    product_id=product_id,
+                    quantity=qty,
+                    price_paid=price_to_pay,
+                    provider_id=prod_provider_id,
+                    deduct_balance=(not skip_balance_check),
+                    customer_email=customer_email,
+                    lang=lang,
+                    source_channel="telegram",
+                    cooldown_seconds=cooldown_sec,
+                    last_error=err_msg,
+                )
+                qid = queued["id"]
+                _USER_ACTIVATION_EMAILS.pop((user_id, product_id), None)
+                safe_p_name = _html.escape(get_product_name(product, lang) if product else prod_title)
+
+                if lang == "ar":
+                    q_text = (
+                        f"⏳ <b>تم استلام طلبك بنجاح (#RLQ-{qid})!</b>\n"
+                        f"──────────────────\n"
+                        f"🛍️ <b>المنتج:</b> <code>{safe_p_name} (x{qty})</code>\n"
+                        f"💵 <b>المبلغ المحجوز:</b> <code>${price_to_pay:.2f} USD</code>\n"
+                        f"⏱️ <b>مدة التجهيز المتوقعة:</b> خلال <code>~{eta_min} دقيقة</code>\n\n"
+                        f"🔄 يقوم النظام الآن بمعالجة طلبك تلقائياً، وسيصلك المنتج هنا في هذه المحادثة فور جاهزيته بدون الحاجة لأي إجراء منك.\n"
+                        f"🛡️ <i>في حال تعذر التجهيز لأي سبب، يتم استرداد كامل المبلغ تلقائياً لمحفظتك.</i>"
+                    )
+                    cancel_lbl = f"❌ إلغاء واسترداد (${price_to_pay:.2f})"
+                elif lang == "ru":
+                    q_text = (
+                        f"⏳ <b>Ваш заказ принят в обработку (#RLQ-{qid})!</b>\n"
+                        f"──────────────────\n"
+                        f"🛍️ <b>Товар:</b> <code>{safe_p_name} (x{qty})</code>\n"
+                        f"💵 <b>Зарезервировано:</b> <code>${price_to_pay:.2f} USD</code>\n"
+                        f"⏱️ <b>Ожидаемое время доставки:</b> около <code>{eta_min} мин.</code>\n\n"
+                        f"🔄 Система автоматически выполнит заказ и отправит товар прямо сюда, как только он будет готов.\n"
+                        f"🛡️ <i>В случае сбоя средства будут автоматически возвращены на ваш баланс.</i>"
+                    )
+                    cancel_lbl = f"❌ Отменить и вернуть (${price_to_pay:.2f})"
+                else:
+                    q_text = (
+                        f"⏳ <b>Order Received &amp; Processing (#RLQ-{qid})!</b>\n"
+                        f"──────────────────\n"
+                        f"🛍️ <b>Product:</b> <code>{safe_p_name} (x{qty})</code>\n"
+                        f"💵 <b>Amount Reserved:</b> <code>${price_to_pay:.2f} USD</code>\n"
+                        f"⏱️ <b>Estimated Delivery:</b> within <code>~{eta_min} min</code>\n\n"
+                        f"🔄 Our system is automatically processing your order and will deliver it right here as soon as it is ready — no action needed.\n"
+                        f"🛡️ <i>If delivery cannot be completed, 100% of your payment is automatically refunded to your wallet.</i>"
+                    )
+                    cancel_lbl = f"❌ Cancel & Refund (${price_to_pay:.2f})"
+
+                from aiogram.utils.keyboard import InlineKeyboardBuilder
+                q_kb = InlineKeyboardBuilder()
+                keyboards.add_ui_button(q_kb, cancel_lbl, "cancel", callback_data=f"cancel_rlq_{qid}", style="danger")
+                q_kb.adjust(1)
+
+                await send_message_with_retry(
+                    message.answer,
+                    text=q_text,
+                    reply_markup=q_kb.as_markup(),
+                    parse_mode="HTML",
+                )
+                logger.info(
+                    f"Auto-queued rate-limited order #RLQ-{qid} for user {user_id}, product #{product_id} (x{qty}), "
+                    f"provider #{prod_provider_id}, retry in {cooldown_sec}s."
+                )
+                return
+            except Exception as rlq_err:
+                if "insufficient balance" in str(rlq_err).lower():
+                    await message.answer(get_text("insufficient_balance", lang))
+                    return
+                logger.error(f"Failed to enqueue rate-limited order for user {user_id}: {rlq_err}")
+
         if prod_provider_id is not None and not is_user_bal_err:
             from database import notify_admins_provider_error
             try:
@@ -1101,6 +1183,49 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
             await send_message_with_retry(bot.send_message, chat_id=news_channel, text=sale_text, parse_mode="HTML", reply_markup=kb)
         except Exception as e:
             logger.error(f"Failed to log sale to news channel: {e}")
+
+@router.callback_query(F.data.startswith("cancel_rlq_"))
+async def cb_cancel_rate_limit_order(callback: CallbackQuery, lang='en'):
+    try:
+        queue_id = int(callback.data.replace("cancel_rlq_", ""))
+    except ValueError:
+        await callback.answer("❌ Invalid order ID.", show_alert=True)
+        return
+
+    user_id = callback.from_user.id
+    from database import cancel_rate_limit_queued_order
+    try:
+        res = await cancel_rate_limit_queued_order(queue_id, user_id)
+        refunded = float(res["refunded"])
+        if lang == "ar":
+            ok_txt = (
+                f"✅ <b>تم إلغاء الطلب (#RLQ-{queue_id}) بنجاح!</b>\n\n"
+                f"💰 تم استرداد مبلغ <code>${refunded:.2f} USD</code> إلى محفظتك بالبوت فوراً."
+            )
+        elif lang == "ru":
+            ok_txt = (
+                f"✅ <b>Заказ (#RLQ-{queue_id}) успешно отменён!</b>\n\n"
+                f"💰 Сумма <code>${refunded:.2f} USD</code> возвращена на ваш баланс."
+            )
+        else:
+            ok_txt = (
+                f"✅ <b>Order (#RLQ-{queue_id}) Cancelled!</b>\n\n"
+                f"💰 <code>${refunded:.2f} USD</code> has been refunded immediately to your wallet."
+            )
+        await callback.message.edit_text(ok_txt, parse_mode="HTML")
+        await callback.answer("✅")
+    except Exception as e:
+        err_s = str(e)
+        if "ORDER_STATUS_COMPLETED" in err_s:
+            msg = "✅ تم تسليم هذا الطلب بالفعل!" if lang == "ar" else "✅ This order has already been delivered!"
+        elif "PROCESSING" in err_s:
+            msg = "⏳ جاري تسليم الطلب في هذه اللحظة، انتظر ثوانٍ قليلة!" if lang == "ar" else "⏳ Delivery is executing right now, please wait a few seconds!"
+        elif "CANCELLED" in err_s or "REFUNDED" in err_s:
+            msg = "ℹ️ تم إلغاء/استرداد هذا الطلب مسبقاً." if lang == "ar" else "ℹ️ This order was already cancelled/refunded."
+        else:
+            msg = f"❌ Unable to cancel: {err_s}"
+        await callback.answer(msg, show_alert=True)
+
 
 @router.callback_query(F.data.startswith("notify_sub_"))
 async def cb_notify_subscribe(callback: CallbackQuery, lang='en'):

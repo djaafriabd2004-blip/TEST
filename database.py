@@ -371,6 +371,36 @@ async def db_init():
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_wallet_tx_user ON wallet_transactions(user_id, created_at DESC);"
         )
+
+        # Auto-Retry Queue for Provider Rate-Limit (HTTP 429) Orders
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS rate_limit_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            provider_id INTEGER,
+            quantity INTEGER NOT NULL,
+            price_paid REAL NOT NULL,
+            customer_email TEXT,
+            client_order_id TEXT,
+            lang TEXT DEFAULT 'en',
+            source_channel TEXT DEFAULT 'telegram',
+            status TEXT DEFAULT 'pending',
+            retry_count INTEGER DEFAULT 0,
+            max_retries INTEGER DEFAULT 8,
+            cooldown_seconds INTEGER DEFAULT 180,
+            last_error TEXT,
+            next_retry_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+            FOREIGN KEY(product_id) REFERENCES products(id) ON DELETE CASCADE
+        );
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rlq_status_next ON rate_limit_queue(status, next_retry_at);"
+        )
         
         # Seed settings if they don't exist
         default_settings = {
@@ -4709,7 +4739,7 @@ async def get_user_activity_ledger(user_id: int, lang: str = 'en') -> Dict[str, 
 
             is_credit = amt >= 0
             # Order refund after hold when timestamps tie (priority 6 > 5)
-            tie_prio = 6 if tx_type == "preorder_refund" else 5
+            tie_prio = 6 if tx_type in ("preorder_refund", "rate_limit_refund") else 5
             events.append({
                 "kind": tx_type,
                 "amount": amt,
@@ -4743,6 +4773,576 @@ async def get_user_activity_ledger(user_id: int, lang: str = 'en') -> Dict[str, 
         },
         "events": events,
     }
+
+
+# ---------------------------------------------------------------------------
+# Auto-Retry Queue for Provider Rate-Limit (HTTP 429) Orders
+# ---------------------------------------------------------------------------
+
+async def create_rate_limit_queued_order(
+    user_id: int,
+    product_id: int,
+    quantity: int,
+    price_paid: float,
+    *,
+    provider_id: Optional[int] = None,
+    deduct_balance: bool = True,
+    customer_email: Optional[str] = None,
+    client_order_id: Optional[str] = None,
+    lang: str = "en",
+    source_channel: str = "telegram",
+    cooldown_seconds: int = 180,
+    last_error: str = "",
+) -> Dict[str, Any]:
+    """
+    Atomically deducts/holds buyer funds (when deduct_balance=True) and persists a
+    rate-limited provider order into `rate_limit_queue` so the background worker
+    automatically retries and delivers once the provider's 429 cooldown expires.
+    """
+    import time as _time
+
+    qty = max(1, int(quantity))
+    hold_amt = round(max(0.0, float(price_paid or 0.0)), 2)
+    cd_sec = max(30, min(3600, int(cooldown_seconds or 180)))
+    now_ts = _time.time()
+    next_retry_at = now_ts + cd_sec
+    # Allow enough retry window (at least 60 minutes, or 3 cooldown cycles + 5 min)
+    expires_at = now_ts + max(3600, cd_sec * 3 + 300)
+
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            async with db.execute("SELECT balance FROM users WHERE user_id = ?;", (user_id,)) as u_cur:
+                u_row = await u_cur.fetchone()
+                if not u_row:
+                    raise Exception("User not found")
+                cur_bal = round(float(u_row["balance"] or 0.0), 2)
+
+            if deduct_balance and hold_amt > 0:
+                if cur_bal < hold_amt:
+                    raise Exception("Insufficient balance")
+                await db.execute(
+                    "UPDATE users SET balance = balance - ? WHERE user_id = ?;",
+                    (hold_amt, user_id),
+                )
+
+            async with db.execute("SELECT name_en, name_ar, provider_id FROM products WHERE id = ?;", (product_id,)) as p_cur:
+                p_row = await p_cur.fetchone()
+                prod_label = (
+                    (p_row["name_en"] or p_row["name_ar"]) if p_row else f"Product #{product_id}"
+                )
+                eff_prov_id = provider_id if provider_id is not None else (p_row["provider_id"] if p_row else None)
+
+            cur = await db.execute(
+                """INSERT INTO rate_limit_queue (
+                       user_id, product_id, provider_id, quantity, price_paid,
+                       customer_email, client_order_id, lang, source_channel,
+                       status, retry_count, max_retries, cooldown_seconds,
+                       last_error, next_retry_at, expires_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 8, ?, ?, ?, ?);""",
+                (
+                    user_id, product_id, eff_prov_id, qty, hold_amt,
+                    str(customer_email) if customer_email else None,
+                    str(client_order_id) if client_order_id else None,
+                    lang or "en", source_channel or "telegram",
+                    cd_sec, str(last_error or "")[:300], next_retry_at, expires_at,
+                ),
+            )
+            qid = int(cur.lastrowid)
+
+            if hold_amt > 0:
+                desc_lbl = f"{prod_label} (x{qty})" if qty > 1 else prod_label
+                await _insert_wallet_tx(
+                    db, user_id, "rate_limit_hold", -hold_amt,
+                    description=desc_lbl, ref_id=f"RLQ#{qid}",
+                )
+
+            await db.commit()
+            return {
+                "id": qid,
+                "price_paid": hold_amt,
+                "cooldown_seconds": cd_sec,
+                "next_retry_at": next_retry_at,
+                "expires_at": expires_at,
+            }
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def cancel_rate_limit_queued_order(queue_id: int, user_id: int) -> Dict[str, Any]:
+    """
+    Allows a buyer to cancel their pending rate-limit queued order before delivery
+    and receive an immediate atomic 100% wallet refund.
+    """
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            async with db.execute(
+                """SELECT q.*, p.name_en, p.name_ar
+                   FROM rate_limit_queue q
+                   LEFT JOIN products p ON p.id = q.product_id
+                   WHERE q.id = ? AND q.user_id = ?;""",
+                (queue_id, user_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                raise Exception("ORDER_NOT_FOUND")
+            if row["status"] != "pending":
+                raise Exception(f"ORDER_STATUS_{str(row['status'] or '').upper()}")
+
+            refund_amt = round(float(row["price_paid"] or 0.0), 2)
+            qty = int(row["quantity"] or 1)
+            prod_name = row["name_en"] or row["name_ar"] or f"Product #{row['product_id']}"
+            desc_lbl = f"{prod_name} (x{qty})" if qty > 1 else prod_name
+
+            upd = await db.execute(
+                "UPDATE rate_limit_queue SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending';",
+                (queue_id,),
+            )
+            if upd.rowcount != 1:
+                raise Exception("ORDER_ALREADY_PROCESSING")
+
+            if refund_amt > 0:
+                await db.execute(
+                    "UPDATE users SET balance = balance + ? WHERE user_id = ?;",
+                    (refund_amt, user_id),
+                )
+                await _insert_wallet_tx(
+                    db, user_id, "rate_limit_refund", refund_amt,
+                    description=desc_lbl, ref_id=f"RLQ#{queue_id}",
+                )
+
+            await db.commit()
+            return {"id": queue_id, "refunded": refund_amt, "product_name": prod_name, "quantity": qty}
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def _refund_rate_limit_queued_order(queue_id: int, reason: str) -> Optional[Dict[str, Any]]:
+    """Atomically transitions a pending/processing queued order to refunded and credits buyer wallet once."""
+    async with aiosqlite.connect(DB_NAME, timeout=30.0) as db:
+        await db.execute("PRAGMA busy_timeout = 30000;")
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE;")
+        try:
+            async with db.execute(
+                """SELECT q.*, p.name_en, p.name_ar, p.name_ru
+                   FROM rate_limit_queue q
+                   LEFT JOIN products p ON p.id = q.product_id
+                   WHERE q.id = ?;""",
+                (queue_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                await db.rollback()
+                return None
+
+            upd = await db.execute(
+                """UPDATE rate_limit_queue
+                   SET status = 'refunded', last_error = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND status IN ('pending', 'processing');""",
+                (str(reason or "")[:300], queue_id),
+            )
+            if upd.rowcount != 1:
+                await db.rollback()
+                return None
+
+            row_d = dict(row)
+            user_id = int(row_d["user_id"])
+            refund_amt = round(float(row_d["price_paid"] or 0.0), 2)
+            qty = int(row_d["quantity"] or 1)
+            prod_name = row_d.get("name_en") or row_d.get("name_ar") or f"Product #{row_d['product_id']}"
+            desc_lbl = f"{prod_name} (x{qty})" if qty > 1 else prod_name
+
+            if refund_amt > 0:
+                await db.execute(
+                    "UPDATE users SET balance = balance + ? WHERE user_id = ?;",
+                    (refund_amt, user_id),
+                )
+                await _insert_wallet_tx(
+                    db, user_id, "rate_limit_refund", refund_amt,
+                    description=desc_lbl, ref_id=f"RLQ#{queue_id}",
+                )
+
+            await db.commit()
+            return row_d
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def _deliver_fulfilled_rlq_order(
+    bot,
+    row_d: Dict[str, Any],
+    product,
+    stock_data_list: list,
+    purchase_time: str,
+    actual_qty: int,
+    partial_refund: float = 0.0,
+):
+    """Sends fulfilled queued order items + TXT file to buyer and logs sale to news channel."""
+    import html as _html
+    from aiogram.types import BufferedInputFile, InlineKeyboardMarkup
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    from localization import get_text
+    from utils import send_message_with_retry, send_private_with_effect, EFFECT_CONFETTI
+    import keyboards
+
+    user_id = int(row_d["user_id"])
+    qty = int(row_d["quantity"] or 1)
+    lang = row_d.get("lang") or "en"
+    try:
+        u = await get_user(user_id)
+        if u and u["language"]:
+            lang = u["language"]
+    except Exception:
+        pass
+
+    prod_dict = dict(product) if product else {}
+    prod_name = prod_dict.get(f"name_{lang}") or prod_dict.get("name_en") or prod_dict.get("name_ar") or "Product"
+    effective_paid = max(0.0, round(float(row_d.get("price_paid") or 0.0) - float(partial_refund or 0.0), 2))
+
+    txt_content = "\n\n".join(stock_data_list)
+    file_time_str = str(purchase_time).replace(":", "-").replace(" ", "_")
+    txt_file = BufferedInputFile(txt_content.encode("utf-8"), filename=f"purchase_{user_id}_{file_time_str}.txt")
+
+    doc_caption = {
+        "ar": f"📄 *ملف طلبك الجاهز (#RLQ-{row_d['id']} — العدد: {actual_qty})*",
+        "en": f"📄 *Your fulfilled order file (#RLQ-{row_d['id']} — Total: {actual_qty})*",
+        "ru": f"📄 *Файл вашего заказа (#RLQ-{row_d['id']} — Всего: {actual_qty})*",
+    }
+    try:
+        await send_message_with_retry(
+            bot.send_document,
+            chat_id=user_id,
+            document=txt_file,
+            caption=doc_caption.get(lang, doc_caption["en"]),
+            parse_mode="Markdown",
+        )
+    except Exception as doc_err:
+        logger.warning(f"RLQ #{row_d['id']}: failed sending TXT doc to {user_id}: {doc_err}")
+
+    builder = InlineKeyboardBuilder()
+    keyboards.add_ui_button(
+        builder,
+        get_text("btn_download_txt", lang),
+        "download_txt",
+        callback_data=f"dl_pur_{str(purchase_time).replace(' ', '_')}",
+        style="primary",
+    )
+    builder.adjust(1)
+
+    preview = txt_content if len(txt_content) <= 2500 and actual_qty <= 5 else (txt_content[:500] + "...\n(See attached TXT file)")
+    header_prefix = {
+        "ar": f"✅ *تم تجهيز وتسليم طلبك تلقائياً (#RLQ-{row_d['id']})!*\n\n",
+        "ru": f"✅ *Ваш заказ автоматически выполнен (#RLQ-{row_d['id']})!*\n\n",
+        "en": f"✅ *Your queued order has been automatically delivered (#RLQ-{row_d['id']})!*\n\n",
+    }.get(lang, f"✅ *Your queued order has been automatically delivered (#RLQ-{row_d['id']})!*\n\n")
+
+    success_text = header_prefix + get_text(
+        "purchase_success",
+        lang,
+        name=f"{prod_name} (x{actual_qty})",
+        price=effective_paid,
+        data=preview,
+    )
+    try:
+        await send_private_with_effect(
+            bot.send_message,
+            chat_id=user_id,
+            text=success_text,
+            effect_id=EFFECT_CONFETTI,
+            chat_type="private",
+            parse_mode="Markdown",
+            reply_markup=builder.as_markup(),
+        )
+    except Exception as msg_err:
+        logger.warning(f"RLQ #{row_d['id']}: failed delivering text to {user_id}: {msg_err}")
+
+    if partial_refund > 0:
+        try:
+            await send_message_with_retry(
+                bot.send_message,
+                chat_id=user_id,
+                text=get_text(
+                    "checkout_partial_delivery_refund",
+                    lang,
+                    actual=actual_qty,
+                    qty=qty,
+                    diff=(qty - actual_qty),
+                    refund=partial_refund,
+                ),
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+    # Log sale to news_channel if configured
+    news_channel = await get_setting("news_channel", "")
+    if news_channel:
+        try:
+            bot_info = await bot.get_me()
+            bot_username = bot_info.username or ""
+            prod_name_en = _html.escape(prod_dict.get("name_en", "") or prod_name)
+            sale_text = (
+                f"⚡️ <b>NEW PURCHASE</b> ⚡️\n"
+                f"──────────────────\n"
+                f"🛍 <b>Product:</b> <code>{prod_name_en} (x{actual_qty})</code>\n"
+                f"💵 <b>Amount Paid:</b> <code>${effective_paid:.2f} USD</code>\n"
+                f"📅 <b>Status:</b> <code>Delivered Successfully</code>\n"
+                f"──────────────────\n"
+                f"👉 <i>Want to buy? Visit our bot:</i> @{bot_username}"
+            )
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [keyboards.make_ui_inline_button("🛍️ Shop Now", "shop", url=f"https://t.me/{bot_username}", style="success")]
+            ]) if bot_username else None
+            await send_message_with_retry(bot.send_message, chat_id=news_channel, text=sale_text, parse_mode="HTML", reply_markup=kb)
+        except Exception as ch_err:
+            logger.debug(f"RLQ #{row_d['id']}: news channel post skipped: {ch_err}")
+
+
+async def _notify_refunded_rlq_order(bot, refunded_row: Dict[str, Any], reason: str):
+    """Notifies buyer (and quietly logs/notifies admins) when a queued order is auto-refunded."""
+    from utils import send_message_with_retry
+
+    user_id = int(refunded_row["user_id"])
+    qid = int(refunded_row["id"])
+    refund_amt = round(float(refunded_row.get("price_paid") or 0.0), 2)
+    lang = refunded_row.get("lang") or "en"
+    try:
+        u = await get_user(user_id)
+        if u and u["language"]:
+            lang = u["language"]
+    except Exception:
+        pass
+
+    prod_name = refunded_row.get(f"name_{lang}") or refunded_row.get("name_en") or refunded_row.get("name_ar") or "Product"
+    if lang == "ar":
+        user_msg = (
+            f"↩️ <b>تعذر إتمام الطلب المؤقت (#RLQ-{qid})</b>\n\n"
+            f"🛍️ <b>المنتج:</b> <code>{prod_name}</code>\n"
+            f"💰 <b>تم استرداد المبلغ بالكامل تلقائياً:</b> <code>${refund_amt:.2f} USD</code> إلى محفظتك بالبوت.\n\n"
+            f"يمكنك إعادة المحاولة لاحقاً أو اختيار منتج آخر في أي وقت."
+        )
+    elif lang == "ru":
+        user_msg = (
+            f"↩️ <b>Не удалось автоматически выполнить заказ (#RLQ-{qid})</b>\n\n"
+            f"🛍️ <b>Товар:</b> <code>{prod_name}</code>\n"
+            f"💰 <b>Средства полностью возвращены:</b> <code>${refund_amt:.2f} USD</code> на ваш баланс.\n\n"
+            f"Вы можете повторить покупку позже."
+        )
+    else:
+        user_msg = (
+            f"↩️ <b>Queued Order Could Not Be Fulfilled (#RLQ-{qid})</b>\n\n"
+            f"🛍️ <b>Product:</b> <code>{prod_name}</code>\n"
+            f"💰 <b>Full Automatic Refund:</b> <code>${refund_amt:.2f} USD</code> has been credited back to your wallet.\n\n"
+            f"You may try ordering again later at any time."
+        )
+
+    try:
+        await send_message_with_retry(bot.send_message, chat_id=user_id, text=user_msg, parse_mode="HTML")
+    except Exception as ue:
+        logger.warning(f"RLQ #{qid}: failed notifying user {user_id} of refund: {ue}")
+
+    try:
+        admin_ids = await get_admin_ids()
+        clean_reason = str(reason or "Unavailable")[:220]
+        adm_msg = (
+            f"↩️ <b>Auto-Refunded Rate-Limited Order (#RLQ-{qid})</b>\n"
+            f"👤 User: <code>{user_id}</code>\n"
+            f"🛍️ Product: <code>{prod_name}</code> (x{refunded_row.get('quantity', 1)})\n"
+            f"💰 Refunded: <code>${refund_amt:.2f} USD</code>\n"
+            f"📝 Reason: <code>{clean_reason}</code>"
+        )
+        for aid in admin_ids:
+            try:
+                await send_message_with_retry(bot.send_message, chat_id=aid, text=adm_msg, parse_mode="HTML")
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+async def process_due_rate_limit_queue(bot) -> Dict[str, int]:
+    """
+    Processes all due `pending` rows in `rate_limit_queue`.
+    Safe across restarts, enforces per-provider cooldown sharing, prevents double delivery/refund.
+    """
+    import time as _time
+    from providers_engine import is_provider_rate_limit_error, parse_rate_limit_cooldown_seconds
+
+    summary = {"completed": 0, "rescheduled": 0, "refunded": 0}
+    now_ts = _time.time()
+
+    # 1. Crash recovery: reset stuck `processing` rows older than 3 minutes back to `pending`
+    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+        await db.execute(
+            """UPDATE rate_limit_queue
+               SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+               WHERE status = 'processing' AND datetime(updated_at) <= datetime('now', '-3 minutes');"""
+        )
+        await db.commit()
+
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """SELECT * FROM rate_limit_queue
+               WHERE status = 'pending' AND next_retry_at <= ?
+               ORDER BY id ASC LIMIT 10;""",
+            (now_ts,),
+        ) as cur:
+            due_rows = [dict(r) for r in await cur.fetchall()]
+
+    if not due_rows:
+        return summary
+
+    provider_cooldown_hit = set()
+
+    for row_d in due_rows:
+        qid = int(row_d["id"])
+        prov_id = row_d.get("provider_id")
+        if prov_id is not None and prov_id in provider_cooldown_hit:
+            continue
+
+        # Atomic claim (prevents race with buyer cancellation or overlapping ticks)
+        async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+            upd = await db.execute(
+                "UPDATE rate_limit_queue SET status = 'processing', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending';",
+                (qid,),
+            )
+            await db.commit()
+            if upd.rowcount != 1:
+                continue
+
+        # Check expiration window
+        if _time.time() > float(row_d.get("expires_at") or 0):
+            refunded_row = await _refund_rate_limit_queued_order(qid, "Retry window expired due to prolonged provider rate limit")
+            if refunded_row:
+                summary["refunded"] += 1
+                await _notify_refunded_rlq_order(bot, refunded_row, "Retry window expired (provider rate limit)")
+            continue
+
+        retry_idx = int(row_d.get("retry_count") or 0)
+        max_retries = int(row_d.get("max_retries") or 8)
+        qty = max(1, int(row_d.get("quantity") or 1))
+        paid_total = round(float(row_d.get("price_paid") or 0.0), 2)
+        idem_ref = f"RLQ_{qid}_r{retry_idx}"
+
+        try:
+            stock_data_list, _, purchase_time, actual_qty = await buy_product(
+                user_id=int(row_d["user_id"]),
+                product_id=int(row_d["product_id"]),
+                quantity=qty,
+                skip_balance_check=True,
+                allow_partial=True,
+                client_order_id=idem_ref,
+                customer_email=row_d.get("customer_email"),
+            )
+            if not stock_data_list or actual_qty <= 0:
+                raise Exception("Out of stock")
+
+            partial_refund = 0.0
+            if actual_qty < qty and paid_total > 0:
+                unit_paid = paid_total / qty
+                partial_refund = round(unit_paid * (qty - actual_qty), 2)
+
+            async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+                await db.execute(
+                    "UPDATE rate_limit_queue SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+                    (qid,),
+                )
+                # Remove temporary hold entry so 📜 History doesn't double-count against the real `orders` record
+                await db.execute(
+                    "DELETE FROM wallet_transactions WHERE user_id = ? AND tx_type = 'rate_limit_hold' AND ref_id = ?;",
+                    (int(row_d["user_id"]), f"RLQ#{qid}"),
+                )
+                if partial_refund > 0:
+                    await db.execute(
+                        "UPDATE users SET balance = balance + ? WHERE user_id = ?;",
+                        (partial_refund, int(row_d["user_id"])),
+                    )
+                    await _insert_wallet_tx(
+                        db, int(row_d["user_id"]), "rate_limit_refund", partial_refund,
+                        description=f"Partial refund (#RLQ-{qid})", ref_id=f"RLQ#{qid}",
+                    )
+                await db.commit()
+
+            product = await get_product(int(row_d["product_id"]))
+            await _deliver_fulfilled_rlq_order(
+                bot, row_d, product, stock_data_list, purchase_time, actual_qty, partial_refund=partial_refund
+            )
+            summary["completed"] += 1
+            logger.info(f"RLQ #{qid} fulfilled automatically for user {row_d['user_id']} (qty={actual_qty}/{qty})")
+            await asyncio.sleep(2.0)
+
+        except Exception as exc:
+            err_str = str(exc)
+            if is_provider_rate_limit_error(exc):
+                new_cd = parse_rate_limit_cooldown_seconds(
+                    exc, default_seconds=max(180, int(row_d.get("cooldown_seconds") or 180))
+                )
+                next_ts = _time.time() + new_cd
+                if (retry_idx + 1) < max_retries and next_ts <= float(row_d.get("expires_at") or 0):
+                    async with aiosqlite.connect(DB_NAME, timeout=20.0) as db:
+                        await db.execute(
+                            """UPDATE rate_limit_queue
+                               SET status = 'pending',
+                                   retry_count = retry_count + 1,
+                                   cooldown_seconds = ?,
+                                   next_retry_at = ?,
+                                   last_error = ?,
+                                   updated_at = CURRENT_TIMESTAMP
+                               WHERE id = ?;""",
+                            (new_cd, next_ts, err_str[:300], qid),
+                        )
+                        # Push back sibling pending orders for the same provider so we don't re-trigger 429
+                        if prov_id is not None:
+                            await db.execute(
+                                """UPDATE rate_limit_queue
+                                   SET next_retry_at = CASE WHEN next_retry_at < ? THEN ? ELSE next_retry_at END,
+                                       updated_at = CURRENT_TIMESTAMP
+                                   WHERE provider_id = ? AND status = 'pending' AND id != ?;""",
+                                (next_ts, next_ts, prov_id, qid),
+                            )
+                        await db.commit()
+                    if prov_id is not None:
+                        provider_cooldown_hit.add(prov_id)
+                    summary["rescheduled"] += 1
+                    logger.info(
+                        f"RLQ #{qid} still rate-limited (attempt {retry_idx + 1}/{max_retries}); next retry in {new_cd}s."
+                    )
+                else:
+                    refunded_row = await _refund_rate_limit_queued_order(qid, f"Max rate-limit retries reached: {err_str}")
+                    if refunded_row:
+                        summary["refunded"] += 1
+                        await _notify_refunded_rlq_order(bot, refunded_row, err_str)
+            else:
+                # Non-rate-limit failure (out of stock, price changed, provider balance, etc.) -> immediate auto-refund
+                refunded_row = await _refund_rate_limit_queued_order(qid, err_str)
+                if refunded_row:
+                    summary["refunded"] += 1
+                    await _notify_refunded_rlq_order(bot, refunded_row, err_str)
+                logger.warning(f"RLQ #{qid} auto-refunded due to non-retryable error: {err_str}")
+
+    return summary
+
+
+async def start_rate_limit_retry_loop(bot):
+    """Background loop that fulfills rate-limited provider orders once cooldown expires."""
+    rlq_logger = logging.getLogger("rate_limit_queue")
+    rlq_logger.info("Provider rate-limit (429) auto-retry fulfillment loop started.")
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await process_due_rate_limit_queue(bot)
+        except Exception as e:
+            rlq_logger.error(f"Error in rate_limit_queue loop: {e}")
+        await asyncio.sleep(15)
 
 
 
