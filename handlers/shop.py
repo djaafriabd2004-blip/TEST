@@ -810,9 +810,25 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
         # Send instant high-priority notification to admins about delivery error / provider failure
         # Always include exact Provider Name + #ID + URL + 1-click button to manage that provider!
         admin_username = "admin"
-        user_info = f"{message.from_user.first_name}"
-        if message.from_user.username:
-            user_info += f" (@{message.from_user.username})"
+        user_info = f"User {user_id}"
+        try:
+            buyer_row = await get_user(user_id)
+            if buyer_row:
+                b_fname = str(buyer_row["first_name"] or "").strip()
+                b_uname = str(buyer_row["username"] or "").strip()
+                if b_fname:
+                    user_info = f"{b_fname} (@{b_uname})" if b_uname else b_fname
+                elif b_uname:
+                    user_info = f"@{b_uname}"
+            elif message.from_user and not getattr(message.from_user, "is_bot", False):
+                user_info = f"{message.from_user.first_name or 'User'}"
+                if message.from_user.username:
+                    user_info += f" (@{message.from_user.username})"
+        except Exception:
+            if message.from_user and not getattr(message.from_user, "is_bot", False):
+                user_info = f"{message.from_user.first_name or 'User'}"
+                if message.from_user.username:
+                    user_info += f" (@{message.from_user.username})"
         prod_title = get_product_name(product, 'en')
         prod_dict = dict(product) if product else {}
         prod_provider_id = prod_dict.get('provider_id')
@@ -881,11 +897,14 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
                         f"🛡️ <i>If delivery cannot be completed, 100% of your payment is automatically refunded to your wallet.</i>"
                     )
 
-                await send_message_with_retry(
-                    message.answer,
-                    text=q_text,
-                    parse_mode="HTML",
-                )
+                try:
+                    await send_message_with_retry(
+                        message.answer,
+                        text=q_text,
+                        parse_mode="HTML",
+                    )
+                except Exception as send_rlq_err:
+                    logger.warning(f"Queued order #RLQ-{qid} committed but failed sending buyer confirmation: {send_rlq_err}")
                 logger.info(
                     f"Auto-queued rate-limited order #RLQ-{qid} for user {user_id}, product #{product_id} (x{qty}), "
                     f"provider #{prod_provider_id}, retry in {cooldown_sec}s."
@@ -893,9 +912,15 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
                 return
             except Exception as rlq_err:
                 if "insufficient balance" in str(rlq_err).lower():
-                    await message.answer(get_text("insufficient_balance", lang))
+                    db_u = await get_user(user_id)
+                    cur_b = float(db_u["balance"] or 0.0) if db_u else 0.0
+                    await message.answer(
+                        get_text("insufficient_balance", lang, balance=cur_b, price=price_to_pay),
+                        reply_markup=keyboards.get_product_view_keyboard(product_id, True, lang),
+                        parse_mode="Markdown",
+                    )
                     return
-                logger.error(f"Failed to enqueue rate-limited order for user {user_id}: {rlq_err}")
+                logger.error(f"Failed to enqueue rate-limited order for user {user_id}: {rlq_err}", exc_info=True)
 
         # Provider Insufficient Balance -> Hold buyer order cleanly & notify Admin with 1-Click "Deposit Completed" button
         if prod_provider_id is not None and not is_user_bal_err and is_provider_insufficient_balance_error(err_msg):
@@ -945,7 +970,10 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
                         f"🔄 Your order is now being processed and will be automatically delivered right here once ready."
                     )
 
-                await send_message_with_retry(message.answer, text=buyer_txt, parse_mode="HTML")
+                try:
+                    await send_message_with_retry(message.answer, text=buyer_txt, parse_mode="HTML")
+                except Exception as send_pbq_err:
+                    logger.warning(f"Queued order #Q-{qid} committed but failed sending buyer confirmation: {send_pbq_err}")
 
                 # High-priority actionable alert to Admins with 1-Click "Deposit Completed" button
                 prov_name_s = _html.escape(str(pbq.get("provider_name") or f"Provider #{prod_provider_id}"))
@@ -1004,9 +1032,15 @@ async def execute_delivery(message: Message, user_id: int, product_id: int, qty:
                 return
             except Exception as pbq_err:
                 if "insufficient balance" in str(pbq_err).lower():
-                    await message.answer(get_text("insufficient_balance", lang))
+                    db_u = await get_user(user_id)
+                    cur_b = float(db_u["balance"] or 0.0) if db_u else 0.0
+                    await message.answer(
+                        get_text("insufficient_balance", lang, balance=cur_b, price=price_to_pay),
+                        reply_markup=keyboards.get_product_view_keyboard(product_id, True, lang),
+                        parse_mode="Markdown",
+                    )
                     return
-                logger.error(f"Failed to enqueue provider-balance order for user {user_id}: {pbq_err}")
+                logger.error(f"Failed to enqueue provider-balance order for user {user_id}: {pbq_err}", exc_info=True)
 
         if prod_provider_id is not None and not is_user_bal_err:
             from database import notify_admins_provider_error

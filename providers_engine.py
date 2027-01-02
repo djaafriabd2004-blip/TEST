@@ -140,6 +140,14 @@ def parse_rate_limit_cooldown_seconds(err: Any, default_seconds: int = 180) -> i
             except (TypeError, ValueError):
                 continue
 
+    # Window-based rate-limit messages like "Maximum 120 requests per minute."
+    if re.search(r"\b(?:per|/)\s*(?:min(?:ute)?|мин(?:уту)?|دقيقة)\b", msg, flags=re.IGNORECASE):
+        return 65
+    if re.search(r"\b(?:per|/)\s*(?:sec(?:ond)?|сек(?:унду)?|ثانية)\b", msg, flags=re.IGNORECASE):
+        return 30
+    if re.search(r"\b(?:per|/)\s*(?:hour|hr|час|ساعة)\b", msg, flags=re.IGNORECASE):
+        return 3600
+
     return max(30, min(3600, int(default_seconds)))
 
 
@@ -2159,8 +2167,8 @@ _ROBOTICVN_CATALOG_CACHE: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
 _ROBOTICVN_CATALOG_LOCKS: Dict[str, asyncio.Lock] = {}
 _ROBOTICVN_RATE_UNTIL: Dict[str, float] = {}
 _ROBOTICVN_QUOTE_CACHE: Dict[Tuple[str, str, Optional[str], int], Tuple[float, float]] = {}
-_ROBOTICVN_CACHE_TTL = 180.0  # 3 minutes catalog TTL with per-key Lock and polite concurrency
-_ROBOTICVN_QUOTE_TTL = 15.0   # 15 seconds live quote TTL per product/variant
+_ROBOTICVN_CACHE_TTL = 300.0  # 5 minutes catalog TTL (prevents burning Roboticvn's 120 req/min limit)
+_ROBOTICVN_QUOTE_TTL = 20.0   # 20 seconds live quote TTL per product/variant
 
 class RoboticvnProviderAdapter(BaseProviderAdapter):
     """
@@ -2254,14 +2262,14 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
         return headers
 
     def _handle_rate_limit(self, cache_key: str, resp: Optional[aiohttp.ClientResponse] = None) -> float:
-        retry_after = 30.0
+        retry_after = 65.0  # Full 1-minute window + 5s buffer for Roboticvn's 120 req/min limit
         if resp is not None:
             ra_hdr = resp.headers.get("Retry-After")
             if ra_hdr:
                 try:
-                    retry_after = max(10.0, min(120.0, float(ra_hdr)))
+                    retry_after = max(15.0, min(180.0, float(ra_hdr)))
                 except (ValueError, TypeError):
-                    retry_after = 30.0
+                    retry_after = 65.0
         _ROBOTICVN_RATE_UNTIL[cache_key] = time.time() + retry_after
         return retry_after
 
@@ -2351,7 +2359,7 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                 async with sem:
                     if rate_limited or time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
                         return []
-                    await asyncio.sleep(0.35)  # Polite pause between requests to prevent rate limit
+                    await asyncio.sleep(0.65)  # Stay safely under Roboticvn's 120 req/min (2 req/sec) ceiling
                     if rate_limited or time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
                         return []
                     url = f"{self.api_v2_url}/products/{m_id}?locale=en-US"
@@ -2455,8 +2463,8 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                         return _ROBOTICVN_CATALOG_CACHE[cache_key][0]
                     return None if rate_limited else []
                 
-                # Use Semaphore(2) to prevent triggering Roboticvn rate limit
-                sem = asyncio.Semaphore(2)
+                # Serialize detail fetches (~90 req/min max) to keep headroom below Roboticvn's 120 req/min limit
+                sem = asyncio.Semaphore(1)
                 tasks = [_fetch_single_product_variants(s, sem, m) for m in masters]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 
@@ -2510,6 +2518,13 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
         if in_cooldown:
             return None
 
+        def _cached_stock_fallback() -> Optional[int]:
+            if cache_key in _ROBOTICVN_CATALOG_CACHE:
+                for p in (_ROBOTICVN_CATALOG_CACHE[cache_key][0] or []):
+                    if matches_product_id(p, provider_product_id) or (var_id and p.get("variant_id") == var_id):
+                        return int(p.get("stock", 0))
+            return None
+
         async def _req(s: aiohttp.ClientSession):
             if pid and var_id:
                 try:
@@ -2520,6 +2535,9 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                         "currency_code": "usd"
                     }
                     async with s.post(q_url, headers=self.get_headers(), json=q_payload, timeout=aiohttp.ClientTimeout(total=8, connect=4)) as q_resp:
+                        if q_resp.status == 429:
+                            self._handle_rate_limit(cache_key, q_resp)
+                            return _cached_stock_fallback()
                         if q_resp.status == 200:
                             q_json = await q_resp.json(content_type=None)
                             q_data = q_json.get("data", {}) if isinstance(q_json, dict) else {}
@@ -2534,10 +2552,16 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                                 return int(avail)
                 except Exception as e:
                     logger.debug(f"Roboticvn quote for stock failed: {e}")
-                    
+
+                if time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                    return _cached_stock_fallback()
+
                 try:
                     d_url = f"{self.api_v2_url}/products/{pid}?locale=en-US"
                     async with s.get(d_url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=8, connect=4)) as d_resp:
+                        if d_resp.status == 429:
+                            self._handle_rate_limit(cache_key, d_resp)
+                            return _cached_stock_fallback()
                         if d_resp.status == 200:
                             d_json = await d_resp.json(content_type=None)
                             p_data = d_json.get("data", {}) if isinstance(d_json, dict) else {}
@@ -2552,6 +2576,9 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                                     return stk
                 except Exception as e:
                     logger.debug(f"Roboticvn product detail for stock failed: {e}")
+
+            if time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                return _cached_stock_fallback()
 
             catalog = await self.fetch_catalog(s)
             if catalog:
@@ -2582,14 +2609,17 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
             if (now_ts - q_ts) < _ROBOTICVN_QUOTE_TTL and q_price > 0:
                 return q_price
 
-        # 1b. If in 429 cooldown, serve cached price without hammering Roboticvn
-        if now_ts < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+        def _cached_price_fallback() -> Optional[float]:
             if cache_key in _ROBOTICVN_CATALOG_CACHE:
                 for p in (_ROBOTICVN_CATALOG_CACHE[cache_key][0] or []):
                     if matches_product_id(p, provider_product_id) or (var_id and p.get("variant_id") == var_id):
                         p_val = float(p.get("price", 0.0))
                         return p_val if p_val > 0 else None
             return None
+
+        # 1b. If in 429 cooldown, serve cached price without hammering Roboticvn
+        if now_ts < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+            return _cached_price_fallback()
 
         async def _req(s: aiohttp.ClientSession):
             if pid and var_id:
@@ -2601,6 +2631,9 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                         "currency_code": "usd"
                     }
                     async with s.post(q_url, headers=self.get_headers(), json=q_payload, timeout=aiohttp.ClientTimeout(total=8, connect=4)) as q_resp:
+                        if q_resp.status == 429:
+                            self._handle_rate_limit(cache_key, q_resp)
+                            return _cached_price_fallback()
                         if q_resp.status == 200:
                             q_json = await q_resp.json(content_type=None)
                             q_data = q_json.get("data", {}) if isinstance(q_json, dict) else {}
@@ -2620,10 +2653,16 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                                     return val
                 except Exception as e:
                     logger.debug(f"Roboticvn quote for price failed: {e}")
-                    
+
+                if time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                    return _cached_price_fallback()
+
                 try:
                     d_url = f"{self.api_v2_url}/products/{pid}?locale=en-US"
                     async with s.get(d_url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=8, connect=4)) as d_resp:
+                        if d_resp.status == 429:
+                            self._handle_rate_limit(cache_key, d_resp)
+                            return _cached_price_fallback()
                         if d_resp.status == 200:
                             d_json = await d_resp.json(content_type=None)
                             p_data = d_json.get("data", {}) if isinstance(d_json, dict) else {}
@@ -2637,6 +2676,9 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                                         return p_usd
                 except Exception as e:
                     logger.debug(f"Roboticvn detail for price failed: {e}")
+
+            if time.time() < _ROBOTICVN_RATE_UNTIL.get(cache_key, 0.0):
+                return _cached_price_fallback()
 
             catalog = await self.fetch_catalog(s)
             if catalog:
@@ -2666,6 +2708,7 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
         GET /api/v2/orders/{id}/delivery
         """
         pid, var_id = self._parse_pid_and_variant(provider_product_id)
+        cache_key = f"{self.base_url}:{self.api_key}"
         
         async def _req(s: aiohttp.ClientSession):
             target_var_id = var_id
@@ -2674,6 +2717,9 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                 try:
                     d_url = f"{self.api_v2_url}/products/{pid}?locale=en-US"
                     async with s.get(d_url, headers=self.get_headers(), timeout=aiohttp.ClientTimeout(total=8, connect=4)) as d_resp:
+                        if d_resp.status == 429:
+                            wait_s = self._handle_rate_limit(cache_key, d_resp)
+                            raise Exception(f"Provider error (429): Rate limit exceeded (retry after {int(round(wait_s))}s)")
                         if d_resp.status == 200:
                             d_json = await d_resp.json(content_type=None)
                             p_data = d_json.get("data", {}) if isinstance(d_json, dict) else {}
@@ -2681,6 +2727,8 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                             if vars_list:
                                 target_var_id = str(vars_list[0].get("id"))
                 except Exception as e:
+                    if is_provider_rate_limit_error(e):
+                        raise
                     logger.warning(f"Failed to resolve variant for {pid}: {e}")
                     
             if not target_var_id:
@@ -2723,6 +2771,10 @@ class RoboticvnProviderAdapter(BaseProviderAdapter):
                         err_text = await resp.text()
                     
                     err_l = str(err_text).lower()
+                    if resp.status == 429 or is_provider_rate_limit_error(err_text):
+                        wait_s = self._handle_rate_limit(cache_key, resp)
+                        base_rl = err_text or "Rate limit exceeded"
+                        raise Exception(f"Provider error (429): {base_rl} (retry after {int(round(wait_s))}s)")
                     if resp.status == 400 and ("wallet" in err_l or "balance" in err_l or "insufficient" in err_l):
                         raise Exception(f"Provider balance insufficient: {err_text}")
                     elif resp.status in [400, 409] and ("out of stock" in err_l or "stock" in err_l or "available" in err_l):

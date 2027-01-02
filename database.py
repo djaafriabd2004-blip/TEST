@@ -4844,9 +4844,9 @@ async def create_rate_limit_queued_order(
                 """INSERT INTO rate_limit_queue (
                        user_id, product_id, provider_id, quantity, price_paid,
                        customer_email, client_order_id, lang, source_channel,
-                       status, retry_count, max_retries, cooldown_seconds,
+                       status, queue_type, retry_count, max_retries, cooldown_seconds,
                        last_error, next_retry_at, expires_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, 8, ?, ?, ?, ?);""",
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'rate_limit', 0, 8, ?, ?, ?, ?);""",
                 (
                     user_id, product_id, eff_prov_id, qty, hold_amt,
                     str(customer_email) if customer_email else None,
